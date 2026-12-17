@@ -1,7 +1,7 @@
 [project]
-name = "macmimic"
+name = "mimic2real"
 version = "0.1.0"
-description = "Train supermimic_mjlab-compatible humanoid motion trackers on Apple silicon (CPU MuJoCo + torch MPS)"
+description = "Sim2real for humanoid motion-imitation policies: training backends, simulation checks and robot deployment tools"
 requires-python = ">=3.12,<3.13"
 # Versions verified together on an M2 MacBook Pro (macOS, arm64).
 dependencies = [
@@ -24,5 +24,5 @@ dev = ["pytest", "ruff"]
 requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
-[tool.setuptools]
-packages = ["macmimic_sim"]
+[tool.setuptools.packages.find]
+include = ["mimic2real*"]

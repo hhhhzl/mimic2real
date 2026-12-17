@@ -18,8 +18,8 @@ from pathlib import Path
 import mujoco
 import numpy as np
 
-from macmimic_sim.robot_model import RobotModel
-from macmimic_sim.upstream import DATA
+from mimic2real.backends.mujoco_cpu.robot_model import RobotModel
+from mimic2real.upstream import DATA
 
 REPORT_STEPS = (1, 10, 25, 50, 100, 200)
 

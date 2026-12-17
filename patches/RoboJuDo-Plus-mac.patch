@@ -1,5 +1,5 @@
 diff --git a/robojudo/config/g1/g1_supermimic_cfg.py b/robojudo/config/g1/g1_supermimic_cfg.py
-index 70a3cf1..779954a 100644
+index 70a3cf1..b74be57 100644
 --- a/robojudo/config/g1/g1_supermimic_cfg.py
 +++ b/robojudo/config/g1/g1_supermimic_cfg.py
 @@ -5,7 +5,7 @@ from robojudo.controller.ctrl_cfgs import KeyboardCtrlCfg, UnitreeCtrlCfg, Upper
@@ -16,7 +16,7 @@ index 70a3cf1..779954a 100644
  _VELOCITY_CHECKPOINT = _SUPERMIMIC_DIR / "outputs/velocity_policy_last.pt"
  _MOTION_FILE = _SUPERMIMIC_DIR / "src/assets/motions/g1/lafan1_npz/dance1_subject1.npz"
 +_REAL_MOTION_FILE = _SUPERMIMIC_DIR / "src/assets/motions/g1/lafan1_npz/walk1_subject1.npz"
-+# Same interface, trained on a Mac with supermimic_mjlab's CPU MuJoCo backend (macmimic workspace).
++# Same interface, trained on a Mac with supermimic_mjlab's CPU MuJoCo backend (mimic2real workspace).
 +_MAC_MOTION_CHECKPOINT = _SUPERMIMIC_DIR / "outputs/supermimic/m2_aligned/policy_best.pt"
  
  # 23-DoF assets are local to this repository; edit paths here for all entry points.

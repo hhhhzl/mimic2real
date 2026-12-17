@@ -17,8 +17,11 @@ import sys
 
 import torch
 
-from macmimic_sim.supermimic_env import FoundationConfig, MacSuperMimicEnv
-from macmimic_sim.upstream import LAFAN_NPZ_DIR
+from mimic2real.backends.mujoco_cpu.supermimic_env import (
+    FoundationConfig,
+    MujocoCpuSuperMimicEnv,
+)
+from mimic2real.upstream import LAFAN_NPZ_DIR
 
 FIELDS = ("body_pos_w", "body_quat_w", "body_lin_vel_w", "body_ang_vel_w")
 
@@ -46,7 +49,7 @@ def main():
     config = FoundationConfig(
         manifest=LAFAN_NPZ_DIR / "manifest.json", clips=tuple(args.clips), num_envs=args.frames, episode_length_s=1e9
     )
-    env = MacSuperMimicEnv(config, device=args.device)
+    env = MujocoCpuSuperMimicEnv(config, device=args.device)
     library, worlds = env.library, torch.arange(args.frames, device=args.device)
     worst = dict.fromkeys(FIELDS, 0.0)
     report = {}

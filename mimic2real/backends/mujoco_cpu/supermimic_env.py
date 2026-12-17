@@ -4,7 +4,7 @@ Same task, interface and transitions as ``src/tasks/supermimic/env.py``: reset
 sampling, reference reset state, noisy observation history, rewards, failure terms
 and episode bookkeeping are copied from it line by line and call the same shared
 tensor functions. The physics model is the exact one mjlab compiles (exported by
-``macmimic_sim.export_model``). Only simulator reads and writes differ:
+``mimic2real.backends.mujoco_cpu.export_model``). Only simulator reads and writes differ:
 
   mjlab                                  here
   robot.data root_link_* / body_link_*   BatchedMujoco arrays after kinematics + cvel
@@ -36,8 +36,8 @@ import numpy as np
 import torch
 from torch import Tensor
 
-from macmimic_sim.batched import BatchedMujoco, WorldField
-from macmimic_sim.upstream import ASSETS, use_supermimic
+from mimic2real.backends.mujoco_cpu.batched import BatchedMujoco, WorldField
+from mimic2real.upstream import ASSETS, use_supermimic
 
 use_supermimic()
 from src.tasks.supermimic.config.morphology import tracked_bodies  # noqa: E402
@@ -72,7 +72,7 @@ def default_threads() -> int:
     return 6
 
 
-class MacSuperMimicEnv:
+class MujocoCpuSuperMimicEnv:
     backend = "mujoco_cpu"
 
     def __init__(
@@ -95,7 +95,7 @@ class MacSuperMimicEnv:
         stem = Path(assets) / f"{config.robot}_supermimic"
         if not stem.with_suffix(".mjb").exists():
             raise FileNotFoundError(
-                f"{stem}.mjb missing; run python -m macmimic_sim.export_model --robot {config.robot}"
+                f"{stem}.mjb missing; run python -m mimic2real.backends.mujoco_cpu.export_model --robot {config.robot}"
             )
         meta = self.meta = json.loads(stem.with_suffix(".json").read_text())
         if tuple(meta["tracked_bodies"]) != tuple(self.tracked_bodies):

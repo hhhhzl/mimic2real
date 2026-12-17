@@ -6,7 +6,7 @@ LAFAN1 is CC BY-NC-ND 4.0 (non-commercial research use only).
 
 from huggingface_hub import snapshot_download
 
-from macmimic_sim.upstream import LAFAN_CSV_DIR
+from mimic2real.upstream import LAFAN_CSV_DIR
 
 snapshot_download(
     repo_id="lvhaidong/LAFAN1_Retargeting_Dataset",

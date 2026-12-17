@@ -25,7 +25,7 @@ from importlib.metadata import version
 import numpy as np
 import torch
 
-from macmimic_sim.upstream import (
+from mimic2real.upstream import (
     ASSETS,
     DATA,
     LAFAN_NPZ_DIR,

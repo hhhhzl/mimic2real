@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 import torch
 
-from macmimic_sim.upstream import LAFAN_NPZ_DIR, SUPERMIMIC_ROOT, use_supermimic
+from mimic2real.upstream import LAFAN_NPZ_DIR, SUPERMIMIC_ROOT, use_supermimic
 
 use_supermimic()
 from src.tasks.supermimic.models.normalization import RunningNorm  # noqa: E402
@@ -74,13 +74,16 @@ def test_rng_state_round_trips_mps_generator():
 
 
 def test_parallel_evaluation_on_mps_matches_cpu():
-    from macmimic_sim.supermimic_env import FoundationConfig, MacSuperMimicEnv
+    from mimic2real.backends.mujoco_cpu.supermimic_env import (
+        FoundationConfig,
+        MujocoCpuSuperMimicEnv,
+    )
 
     reports = []
     for device in ("cpu", "mps"):
         config = FoundationConfig(manifest=LAFAN_NPZ_DIR / "manifest.json",
                                   clips=("walk1_subject1", "dance1_subject1"), num_envs=2, episode_length_s=1e9)
-        env = MacSuperMimicEnv(config, device=device, threads=2)
+        env = MujocoCpuSuperMimicEnv(config, device=device, threads=2)
         reports.append(evaluate(env, max_steps_per_clip=30))
         env.close()
     for cpu_row, mps_row in zip(reports[0]["motions"], reports[1]["motions"], strict=True):

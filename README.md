@@ -1,19 +1,23 @@
-# macmimic
+# mimic2real
 
-Train [supermimic_mjlab](https://github.com/Breezewrf/supermimic_mjlab)-compatible humanoid
-motion trackers on an Apple-silicon Mac, and deploy them through
+Sim2real for humanoid motion-imitation policies: training, simulation checks and deployment on
+the robot. It currently covers [supermimic_mjlab](https://github.com/Breezewrf/supermimic_mjlab)
+motion trackers on a Unitree G1 29-DoF, trained on an Apple-silicon Mac and deployed through
 [RoboJuDo-Plus](https://github.com/chifongip/RoboJuDo-Plus/tree/supermimic).
 
 The checkpoint format is the contract: a model trained here has the same observation,
 reference, action and network layout as supermimic_mjlab's, so RoboJuDo-Plus loads it unchanged.
-Only the simulator is replaced. Physics runs on CPU MuJoCo threads, using the exact model that
-mjlab compiles. The learner runs on torch MPS.
+Only the simulator is replaced. Physics runs on CPU MuJoCo threads
+(`mimic2real.backends.mujoco_cpu`), using the exact model that mjlab compiles. The learner runs
+on torch MPS.
 
 ## Layout
 
 ```
-macmimic/
-  macmimic_sim/        simulator side: model export, batched CPU MuJoCo, SuperMimicEnv on it
+mimic2real/
+  mimic2real/          Python package
+    upstream.py            third_party locations and import access to supermimic_mjlab
+    backends/mujoco_cpu/   training simulator: model export, batched CPU MuJoCo, SuperMimicEnv on it
   tools/               command-line tools: data, parity checks, benchmarks, deployment checks
   tests/               pytest checks of the CPU environment and the learner on MPS
   patches/             local changes to the third-party checkouts, one patch per checkout
@@ -65,7 +69,7 @@ uv sync --python 3.12
   --output-dir src/assets/motions/g1/lafan1_npz --input-fps 30 --output-fps 50)
 
 # exact training model for the CPU simulator, plus reference trajectories from the original one
-.venv/bin/python -m macmimic_sim.export_model
+.venv/bin/python -m mimic2real.backends.mujoco_cpu.export_model
 .venv/bin/python tools/record_parity_baseline.py
 
 # deployment environment
@@ -94,7 +98,7 @@ the editable packages of `.venv-deploy` (the two `uv pip install -e` lines above
 | command | what it does |
 |---|---|
 | `python tools/download_lafan.py` | fetch the G1 LAFAN1 retargeting CSVs into `data/lafan1/g1` |
-| `python -m macmimic_sim.export_model` | compile the training scene with mjlab, save it as `.mjb` with joint/actuator mapping and robot constants in `.json`, verify the round trip |
+| `python -m mimic2real.backends.mujoco_cpu.export_model` | compile the training scene with mjlab, save it as `.mjb` with joint/actuator mapping and robot constants in `.json`, verify the round trip |
 | `python tools/record_parity_baseline.py` | run a policy in the original SuperMimicEnv (Warp on CPU) and save per-step trajectories to `data/parity` |
 | `python tools/check_open_loop_parity.py` | replay those actions in C MuJoCo on the exported model and report drift |
 | `python tools/bench_sim_throughput.py` | batched CPU MuJoCo control steps per second on the exported model |
@@ -143,7 +147,7 @@ the editable packages of `.venv-deploy` (the two `uv pip install -e` lines above
 ## Training on this Mac
 
 supermimic_mjlab's own scripts train and evaluate. `--env-backend mujoco-cpu` replaces its
-SuperMimicEnv with `macmimic_sim/supermimic_env.py`: the same task code (copied line by line;
+SuperMimicEnv with `mimic2real/backends/mujoco_cpu/supermimic_env.py`: the same task code (copied line by line;
 a test fails when the upstream files change), stepping the exported mjlab model on C MuJoCo
 threads. The learner runs on MPS with only the float64 workarounds listed below.
 
@@ -284,7 +288,7 @@ CRC rejects and motion-switcher calls.
 - The virtual environments live in `.venv.nosync` and `.venv-deploy.nosync`, with `.venv` and
   `.venv-deploy` as symlinks. This folder is on the iCloud-synced Desktop, and iCloud sets the
   macOS hidden flag on every file inside a folder whose name starts with a dot, within about 15 s.
-  Python 3.12 skips `.pth` files with that flag, so editable installs (`macmimic_sim`,
+  Python 3.12 skips `.pth` files with that flag, so editable installs (`mimic2real`,
   `robojudo`, `mujoco_viewer`, `unitree_sdk2py`) stopped importing with `ModuleNotFoundError`
   and `chflags nohidden` was undone within seconds. iCloud leaves `*.nosync` folders alone, and
   their contents are not uploaded. When creating an environment, create the `.nosync` folder and
@@ -292,7 +296,7 @@ CRC rejects and motion-switcher calls.
 - Compiled model names carry mjlab's `robot/` prefix. Actuators are not in joint order, so map
   joint-ordered targets with `actuator_of_joint` from the JSON file.
 - mjlab state vectors give every velocity in the world frame, but a MuJoCo free joint stores its
-  angular velocity in the body frame. `macmimic_sim/robot_model.py` converts between the two.
+  angular velocity in the body frame. `mimic2real/backends/mujoco_cpu/robot_model.py` converts between the two.
 - PD target = `default_q + action_scale * action - encoder_bias`, as in mjlab's
   JointPositionAction. Training gains, effort limits, action scale and default pose equal
   RoboJuDo-Plus's G1 SuperMimic deployment presets.

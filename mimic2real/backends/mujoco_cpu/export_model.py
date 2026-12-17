@@ -6,7 +6,7 @@ same model the GPU training uses. Alongside the binary model, a JSON file record
 the action mapping and robot constants read from the live mjlab objects, plus
 versions and hashes for provenance.
 
-Usage: python -m macmimic_sim.export_model [--robot g1_29dof]
+Usage: python -m mimic2real.backends.mujoco_cpu.export_model [--robot g1_29dof]
 Writes assets/<robot>_supermimic.mjb and assets/<robot>_supermimic.json
 """
 
@@ -19,7 +19,7 @@ from importlib.metadata import version
 import mujoco
 import numpy as np
 
-from macmimic_sim.upstream import ASSETS, LAFAN_NPZ_DIR, SUPERMIMIC_ROOT, git_commit, use_supermimic
+from mimic2real.upstream import ASSETS, LAFAN_NPZ_DIR, SUPERMIMIC_ROOT, git_commit, use_supermimic
 
 
 PREFIX = "robot/"  # mjlab attaches the robot entity under this name prefix

@@ -15,7 +15,7 @@ from pathlib import Path
 import mujoco
 import numpy as np
 
-from macmimic_sim.upstream import ASSETS
+from mimic2real.upstream import ASSETS
 
 
 @dataclass(frozen=True)

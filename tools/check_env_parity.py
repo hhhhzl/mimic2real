@@ -20,8 +20,11 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from macmimic_sim.supermimic_env import FoundationConfig, MacSuperMimicEnv
-from macmimic_sim.upstream import DATA, LAFAN_NPZ_DIR
+from mimic2real.backends.mujoco_cpu.supermimic_env import (
+    FoundationConfig,
+    MujocoCpuSuperMimicEnv,
+)
+from mimic2real.upstream import DATA, LAFAN_NPZ_DIR
 
 REPORT_STEPS = (1, 10, 25, 50, 100, 200)
 
@@ -41,7 +44,7 @@ def main():
     config = FoundationConfig(
         manifest=LAFAN_NPZ_DIR / "manifest.json", clips=tuple(names), num_envs=len(paths), episode_length_s=1e9
     )
-    env = MacSuperMimicEnv(config, device="cpu")
+    env = MujocoCpuSuperMimicEnv(config, device="cpu")
     J = env.layout.num_joints
     first = torch.tensor(np.stack([r["state"][0] for r in recordings]))
     worlds = torch.arange(len(paths))

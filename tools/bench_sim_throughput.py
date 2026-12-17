@@ -6,7 +6,7 @@ model, solver options and actuator mapping that the training scene uses.
 Fallen worlds are reset so the batch keeps a mix of standing and falling robots.
 
 Usage: python tools/bench_sim_throughput.py [--worlds 1024] [--threads 8] [--steps 50]
-Requires assets/<robot>_supermimic.mjb from `python -m macmimic_sim.export_model`.
+Requires assets/<robot>_supermimic.mjb from `python -m mimic2real.backends.mujoco_cpu.export_model`.
 """
 
 import argparse
@@ -17,7 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 import mujoco
 import numpy as np
 
-from macmimic_sim.upstream import ASSETS
+from mimic2real.upstream import ASSETS
 
 
 def main():

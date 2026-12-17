@@ -5,7 +5,7 @@ import functools
 import pytest
 import torch
 
-from macmimic_sim.upstream import LAFAN_NPZ_DIR, use_supermimic
+from mimic2real.upstream import LAFAN_NPZ_DIR, use_supermimic
 
 use_supermimic()
 from src.tasks.supermimic.config.rl_cfg import OnlineConfig  # noqa: E402
@@ -18,10 +18,13 @@ BATCH, HORIZON, SLICE = 8, 4, 3  # slices of 3, 3 and 2 trajectories
 
 
 def make_trainer(device):
-    from macmimic_sim.supermimic_env import FoundationConfig, MacSuperMimicEnv
+    from mimic2real.backends.mujoco_cpu.supermimic_env import (
+        FoundationConfig,
+        MujocoCpuSuperMimicEnv,
+    )
 
     clips = ("walk1_subject1",)
-    env = MacSuperMimicEnv(
+    env = MujocoCpuSuperMimicEnv(
         FoundationConfig.training(
             manifest=LAFAN_NPZ_DIR / "manifest.json", num_envs=BATCH, clips=clips, motion_anchor_ori_b=True
         ),

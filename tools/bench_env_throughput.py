@@ -1,6 +1,6 @@
 """Control steps per second of the CPU MuJoCo SuperMimic environment, task math included.
 
-Builds MacSuperMimicEnv with training settings (randomization, reset and sensor
+Builds MujocoCpuSuperMimicEnv with training settings (randomization, reset and sensor
 noise, return-weighted resets, torso anchor observation) and steps it with random
 normalized actions, so robots fall and reset as in early training. Reports
 environment steps per second and how a step splits between physics (the thread
@@ -15,8 +15,8 @@ import time
 
 import torch
 
-from macmimic_sim.supermimic_env import FoundationConfig, MacSuperMimicEnv, default_threads
-from macmimic_sim.upstream import LAFAN_NPZ_DIR
+from mimic2real.backends.mujoco_cpu.supermimic_env import FoundationConfig, MujocoCpuSuperMimicEnv, default_threads
+from mimic2real.upstream import LAFAN_NPZ_DIR
 
 
 def main():
@@ -31,7 +31,7 @@ def main():
     config = FoundationConfig.training(
         manifest=LAFAN_NPZ_DIR / "manifest.json", num_envs=args.num_envs, motion_anchor_ori_b=True
     )
-    env = MacSuperMimicEnv(config, device=args.device, threads=args.threads)
+    env = MujocoCpuSuperMimicEnv(config, device=args.device, threads=args.threads)
     physics = [0.0]
     step = env.sim.step
 

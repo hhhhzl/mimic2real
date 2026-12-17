@@ -6,14 +6,14 @@ import numpy as np
 import pytest
 import torch
 
-from macmimic_sim.supermimic_env import (
+from mimic2real.backends.mujoco_cpu.supermimic_env import (
     ENCODER_BIAS_RANGE,
     FOOT_FRICTION_RANGE,
     UPSTREAM_SOURCES,
     FoundationConfig,
-    MacSuperMimicEnv,
+    MujocoCpuSuperMimicEnv,
 )
-from macmimic_sim.upstream import DATA, LAFAN_NPZ_DIR, SUPERMIMIC_ROOT
+from mimic2real.upstream import DATA, LAFAN_NPZ_DIR, SUPERMIMIC_ROOT
 
 MANIFEST = LAFAN_NPZ_DIR / "manifest.json"
 CLIPS = ("walk1_subject1", "run1_subject2")
@@ -30,7 +30,7 @@ def make_env(num_envs=4, training=False, device="cpu", seed=0, **overrides):
     factory = FoundationConfig.training if training else FoundationConfig
     config = factory(manifest=MANIFEST, clips=CLIPS, num_envs=num_envs, seed=seed, motion_anchor_ori_b=True,
                      **overrides)
-    return MacSuperMimicEnv(config, device=device, threads=2)
+    return MujocoCpuSuperMimicEnv(config, device=device, threads=2)
 
 
 @pytest.fixture(scope="module")
@@ -43,7 +43,7 @@ def training_env():
 def test_mirrored_upstream_files_are_unchanged():
     for path, digest in UPSTREAM_SOURCES.items():
         actual = hashlib.sha256((SUPERMIMIC_ROOT / path).read_bytes()).hexdigest()
-        assert actual == digest, f"{path} changed upstream: re-synchronize macmimic_sim/supermimic_env.py"
+        assert actual == digest, f"{path} changed upstream: re-synchronize mimic2real/backends/mujoco_cpu/supermimic_env.py"
 
 
 def test_transition_has_upstream_layout(training_env):

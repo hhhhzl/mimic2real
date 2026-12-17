@@ -594,16 +594,17 @@ index 38e3d99..2a4805c 100644
    def diagnostics(self):
 diff --git a/src/tasks/supermimic/env_backend.py b/src/tasks/supermimic/env_backend.py
 new file mode 100644
-index 0000000..82c6011
+index 0000000..67551c9
 --- /dev/null
 +++ b/src/tasks/supermimic/env_backend.py
-@@ -0,0 +1,54 @@
+@@ -0,0 +1,55 @@
 +"""Simulator backend selection for training and evaluation scripts.
 +
 +mjlab: SuperMimicEnv on mjlab / MuJoCo Warp (CUDA, or Warp's CPU device).
-+mujoco-cpu: the same task on batched C MuJoCo threads (macmimic_sim.supermimic_env),
-+  stepping the exact model mjlab compiles; for Apple silicon, where Warp has no GPU
-+  device. It is headless and needs the macmimic workspace package installed.
++mujoco-cpu: the same task on batched C MuJoCo threads
++  (mimic2real.backends.mujoco_cpu.supermimic_env), stepping the exact model mjlab
++  compiles; for Apple silicon, where Warp has no GPU device. It is headless and needs
++  the mimic2real workspace package installed.
 +Both expose the same environment interface, transitions and simulation metadata,
 +so checkpoints are interchangeable.
 +"""
@@ -640,12 +641,12 @@ index 0000000..82c6011
 +    return SuperMimicEnv(config, device=device, library=library)
 +  if backend == "mujoco-cpu":
 +    try:
-+      from macmimic_sim.supermimic_env import MacSuperMimicEnv
++      from mimic2real.backends.mujoco_cpu.supermimic_env import MujocoCpuSuperMimicEnv
 +    except ImportError as error:
 +      raise RuntimeError(
-+        "--env-backend mujoco-cpu needs the macmimic workspace package (macmimic_sim)"
++        "--env-backend mujoco-cpu needs the mimic2real workspace package installed"
 +      ) from error
-+    return MacSuperMimicEnv(config, device=device, library=library, threads=threads)
++    return MujocoCpuSuperMimicEnv(config, device=device, library=library, threads=threads)
 +  raise ValueError(f"Unknown simulator backend {backend!r}; expected one of {BACKENDS}")
 +
 +
