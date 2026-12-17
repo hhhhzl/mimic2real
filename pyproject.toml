@@ -1,0 +1,28 @@
+[project]
+name = "macmimic"
+version = "0.1.0"
+description = "Train supermimic_mjlab-compatible humanoid motion trackers on Apple silicon (CPU MuJoCo + torch MPS)"
+requires-python = ">=3.12,<3.13"
+# Versions verified together on an M2 MacBook Pro (macOS, arm64).
+dependencies = [
+    "torch==2.15.0",
+    "mujoco==4.1.0",
+    # mjlab is used to compile the exact training scene, convert motions and
+    # run the original environment on Warp's CPU device as a parity reference.
+    "mjlab==1.2.0",
+    "mujoco-warp==3.8.1",
+    "warp-lang==1.12.0",
+    "scipy==1.17.0",
+    "numpy",
+    "huggingface_hub",
+]
+
+[dependency-groups]
+dev = ["pytest", "ruff"]
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["macmimic_sim"]

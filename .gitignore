@@ -1,0 +1,21 @@
+# Upstream checkouts are git submodules under third_party/ (see .gitmodules).
+# CycloneDDS built from third_party/cyclonedds by tools/install_dds_macos.sh
+/third_party/cyclonedds-install/
+
+# Downloaded data and generated artifacts
+/data/
+/outputs/
+/logs/
+/assets/*.mjb
+
+# Virtual environments live in *.nosync folders (iCloud leaves them alone) behind .venv symlinks.
+.venv
+.venv-*
+.venv*.nosync/
+__pycache__/
+*.egg-info/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+MUJOCO_LOG.TXT
+.DS_Store

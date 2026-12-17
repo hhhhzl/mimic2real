@@ -1,0 +1,654 @@
+diff --git a/scripts/evaluate_supermimic.py b/scripts/evaluate_supermimic.py
+index ce040f3..2bfe3a5 100644
+--- a/scripts/evaluate_supermimic.py
++++ b/scripts/evaluate_supermimic.py
+@@ -12,6 +12,11 @@ import torch
+ 
+ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+ from src.tasks.supermimic.config.cli import add_robot_argument, resolve_robot_arguments
++from src.tasks.supermimic.env_backend import (
++  add_env_backend_arguments,
++  make_env,
++  validate_env_backend_arguments,
++)
+ from src.tasks.supermimic.config.task_cfg import (
+   FoundationConfig,
+ )
+@@ -59,6 +64,7 @@ def main(*, playback=False):
+   )
+   parser.add_argument("--clips", nargs="*", default=[])
+   parser.add_argument("--device", default="cuda:0")
++  add_env_backend_arguments(parser)
+   parser.add_argument("--seed", type=int, default=0)
+   parser.add_argument(
+     "--num-envs",
+@@ -142,7 +148,10 @@ def main(*, playback=False):
+   )
+   args = parser.parse_args()
+   resolve_robot_arguments(args, parser, default_manifest=False)
++  validate_env_backend_arguments(parser, args)
+   visual = playback or args.viewer != "none" or args.video is not None
++  if args.env_backend == "mujoco-cpu" and (args.viewer != "none" or args.video):
++    parser.error("--env-backend mujoco-cpu is headless: use --viewer none and no --video")
+   single_env = visual or args.world_model is not None
+   max_envs = args.num_envs if args.num_envs is not None else (1 if single_env else 64)
+   if max_envs < 1:
+@@ -169,6 +178,8 @@ def main(*, playback=False):
+     parser.error("--perturbations requires --viewer native")
+   if args.device.startswith("cuda") and not torch.cuda.is_available():
+     parser.error("CUDA is not visible to this Python process")
++  if args.device.startswith("mps") and not torch.backends.mps.is_available():
++    parser.error("MPS is not available to this Python process")
+   if args.policy and args.checkpoint:
+     parser.error("Select either --policy or --checkpoint")
+   if playback and not (args.policy or args.checkpoint):
+@@ -211,8 +222,6 @@ def main(*, playback=False):
+       )
+     except ValueError as error:
+       parser.error(str(error))
+-  from src.tasks.supermimic.env import SuperMimicEnv
+-
+   try:
+     num_envs = evaluation_env_count(
+       args.manifest,
+@@ -244,7 +253,7 @@ def main(*, playback=False):
+       saved and saved["config"].get("motion_anchor_ori_b", False)
+     ),
+   )
+-  env = SuperMimicEnv(config, device=args.device)
++  env = make_env(args.env_backend, config, args.device, threads=args.sim_threads)
+   displays = []
+   live_viewer = None
+   comparison = None
+diff --git a/scripts/train_supermimic.py b/scripts/train_supermimic.py
+index d3fd503..f45ea94 100644
+--- a/scripts/train_supermimic.py
++++ b/scripts/train_supermimic.py
+@@ -21,6 +21,12 @@ from src.tasks.supermimic.config.task_cfg import (
+   FoundationConfig,
+ )
+ from src.tasks.supermimic.data.world_model_data import file_sha256
++from src.tasks.supermimic.env_backend import (
++  add_env_backend_arguments,
++  make_env,
++  physics_backend,
++  validate_env_backend_arguments,
++)
+ from src.tasks.supermimic.models.kinematics import robot_metadata
+ from src.tasks.supermimic.mdp.reset_sampler import ResetSampler
+ from src.tasks.supermimic.models.policy import schema_for_dimension
+@@ -54,10 +60,17 @@ from src.tasks.supermimic.rl.training_runner import (
+ 
+ 
+ def evaluate_actor(
+-  actor, manifest, config, device, limit=None, max_envs=64, *, library=None
++  actor,
++  manifest,
++  config,
++  device,
++  limit=None,
++  max_envs=64,
++  *,
++  library=None,
++  backend="mjlab",
++  sim_threads=None,
+ ):
+-  from src.tasks.supermimic.env import SuperMimicEnv
+-
+   if max_envs < 1:
+     raise ValueError("Evaluation environment count must be positive")
+   num_envs = (
+@@ -69,7 +82,8 @@ def evaluate_actor(
+   env = None
+   try:
+     actor.eval()
+-    env = SuperMimicEnv(
++    env = make_env(
++      backend,
+       FoundationConfig(
+         robot=config.robot,
+         manifest=manifest,
+@@ -83,8 +97,9 @@ def evaluate_actor(
+         relative_orientation=config.relative_orientation,
+         motion_anchor_ori_b=config.motion_anchor_ori_b,
+       ),
+-      device=device,
++      device,
+       library=library,
++      threads=sim_threads,
+     )
+     with tqdm(
+       total=len(env.library.names),
+@@ -110,6 +125,7 @@ def main():
+     help="CPU workers for NPZ loading and validation (default: 1, serial)",
+   )
+   parser.add_argument("--device", default="cuda:0")
++  add_env_backend_arguments(parser)
+   parser.add_argument("--output", type=Path)
+   parser.add_argument("--resume", type=Path)
+   parser.add_argument(
+@@ -197,6 +213,12 @@ def main():
+     help="Debug only: explicitly label limited evaluations",
+   )
+   parser.add_argument("--cpu-threads", type=int, default=4)
++  parser.add_argument(
++    "--policy-microbatch-size",
++    type=int,
++    help="Imagine the policy batch this many trajectories at a time and sum their "
++    "gradients before one actor step: same update, less memory (default: whole batch)",
++  )
+   parser.add_argument(
+     "--detect-anomaly",
+     action="store_true",
+@@ -224,6 +246,7 @@ def main():
+   args = parser.parse_args()
+   resolve_robot_arguments(args, parser)
+   validate_logging_arguments(parser, args)
++  validate_env_backend_arguments(parser, args)
+   if min(
+     args.iterations,
+     args.eval_interval,
+@@ -234,10 +257,14 @@ def main():
+     args.cpu_threads,
+   ) < 1 or (args.evaluation_limit is not None and args.evaluation_limit < 1):
+     parser.error("Counts must be positive")
++  if args.policy_microbatch_size is not None and args.policy_microbatch_size < 1:
++    parser.error("--policy-microbatch-size must be positive")
+   if args.full_checkpoint_interval < 0:
+     parser.error("--full-checkpoint-interval must be nonnegative")
+   if args.device.startswith("cuda") and not torch.cuda.is_available():
+     parser.error("CUDA is not visible to this Python process")
++  if args.device.startswith("mps") and not torch.backends.mps.is_available():
++    parser.error("MPS is not available to this Python process")
+   torch.set_num_threads(args.cpu_threads)
+   torch.backends.cuda.matmul.allow_tf32 = True
+   torch.autograd.set_detect_anomaly(args.detect_anomaly)
+@@ -321,9 +348,8 @@ def main():
+   with TrainingRuntime(args, output, console) as runtime:
+     sim_log = runtime.sim_log
+     with simulator_output(sim_log, args.verbose_sim):
+-      from src.tasks.supermimic.env import SuperMimicEnv
+-
+-      env = runtime.env = SuperMimicEnv(
++      env = runtime.env = make_env(
++        args.env_backend,
+         FoundationConfig.training(
+           robot=args.robot,
+           manifest=args.manifest,
+@@ -339,13 +365,15 @@ def main():
+           relative_orientation=config.relative_orientation,
+           motion_anchor_ori_b=config.motion_anchor_ori_b,
+         ),
+-        device=args.device,
++        args.device,
++        threads=args.sim_threads,
+       )
+       trainer = runtime.trainer = OnlineTrainer(
+         env,
+         robot_metadata(args.robot),
+         config,
+         total_iterations=args.iterations,
++        policy_microbatch_size=args.policy_microbatch_size,
+       )
+       if saved:
+         trainer.load_state_dict(saved)
+@@ -369,7 +397,9 @@ def main():
+       "execution": {
+         "compiled": trainer.kernels.enabled,
+         "mlp_precision": config.amp if args.device.startswith("cuda") else "fp32",
+-        "physics_precision": "fp32",
++        "physics_precision": "fp32" if args.env_backend == "mjlab" else "fp64",
++        "physics_backend": physics_backend(env),
++        "policy_microbatch_size": args.policy_microbatch_size or config.policy_batch_size,
+       },
+       "simulation": trainer.simulation_parameters,
+       "evaluation_limit": args.evaluation_limit,
+@@ -454,6 +484,8 @@ def main():
+           args.evaluation_limit,
+           max_envs=args.eval_num_envs,
+           library=env.library,
++          backend=args.env_backend,
++          sim_threads=args.sim_threads,
+         )
+       report["evaluation_wall_seconds"] = time.perf_counter() - evaluation_started
+       report["iteration"] = trainer.iteration
+diff --git a/src/tasks/supermimic/models/normalization.py b/src/tasks/supermimic/models/normalization.py
+index 2650d4e..017d8f6 100644
+--- a/src/tasks/supermimic/models/normalization.py
++++ b/src/tasks/supermimic/models/normalization.py
+@@ -9,8 +9,14 @@ class RunningNorm(nn.Module):
+ 
+   Update only from real collection data. Forward preserves input gradients and
+   never changes statistics, including while the owning model is in train mode.
++
++  On a device without FP64 (Apple MPS) the statistics (mean, var, count) stay on
++  the CPU with their dtypes, updates move the samples there, and forward reads an
++  FP32 copy of the mean kept on the device. Checkpoint keys and dtypes are unchanged.
+   """
+ 
++  _HOST_STATISTICS = ("mean", "var", "count")
++
+   def __init__(self, dim: int, eps: float = 1e-2, max_count: int = 200_000_000):
+     super().__init__()
+     if dim < 1 or eps <= 0 or max_count < 1:
+@@ -20,6 +26,33 @@ class RunningNorm(nn.Module):
+     self.register_buffer("var", torch.ones(dim, dtype=torch.float64))
+     self.register_buffer("std", torch.ones(dim))
+     self.register_buffer("count", torch.zeros((), dtype=torch.long))
++    self._device_mean = None
++
++  def _apply(self, fn, recurse=True):
++    if fn(self.std).device.type != "mps":
++      super()._apply(fn, recurse)
++      self._device_mean = None
++      return self
++    statistics = {name: self._buffers[name] for name in self._HOST_STATISTICS}
++    for name in statistics:
++      self._buffers[name] = None  # skipped by Module._apply; keeps the key order
++    super()._apply(fn, recurse)
++    for name, value in statistics.items():
++      self._buffers[name] = value.cpu()
++    self._sync_device_mean()
++    return self
++
++  def _sync_device_mean(self) -> None:
++    if self.mean.device != self.std.device:
++      self._device_mean = self.mean.to(self.std.dtype).to(self.std.device)
++
++  def _load_from_state_dict(self, *args, **kwargs):
++    super()._load_from_state_dict(*args, **kwargs)
++    self._sync_device_mean()
++
++  def _mean_like(self, tensor: Tensor) -> Tensor:
++    mean = self.mean if self.mean.device == tensor.device else self._device_mean
++    return mean.to(tensor.dtype)
+ 
+   @torch.no_grad()
+   def update(self, samples: Tensor) -> None:
+@@ -27,7 +60,7 @@ class RunningNorm(nn.Module):
+       return
+     if samples.shape[-1] != self.dim:
+       raise ValueError(f"RunningNorm expected {self.dim} features")
+-    samples = samples.detach().reshape(-1, self.dim).double()
++    samples = samples.detach().reshape(-1, self.dim).to(self.mean.device).double()
+     if not len(samples):
+       return
+     if not torch.isfinite(samples).all():
+@@ -44,16 +77,13 @@ class RunningNorm(nn.Module):
+     ) / total
+     self.mean.copy_(updated_mean)
+     self.var.copy_(updated_var.clamp_min(0))
+-    self.std.copy_(self.var.sqrt())
++    self.std.copy_(self.var.sqrt().to(self.std.dtype))
+     self.count.copy_(total)
++    self._sync_device_mean()
+ 
+   def forward(self, inputs: Tensor) -> Tensor:
+-    return (inputs - self.mean.to(inputs.dtype)) / (
+-      self.std.to(inputs.dtype) + self.eps
+-    )
++    return (inputs - self._mean_like(inputs)) / (self.std.to(inputs.dtype) + self.eps)
+ 
+   def denormalize(self, outputs: Tensor) -> Tensor:
+     """Restore physical units without changing statistics or input gradients."""
+-    return outputs * (self.std.to(outputs.dtype) + self.eps) + self.mean.to(
+-      outputs.dtype
+-    )
++    return outputs * (self.std.to(outputs.dtype) + self.eps) + self._mean_like(outputs)
+diff --git a/src/tasks/supermimic/rl/evaluation.py b/src/tasks/supermimic/rl/evaluation.py
+index f7e8cb8..da9faf5 100644
+--- a/src/tasks/supermimic/rl/evaluation.py
++++ b/src/tasks/supermimic/rl/evaluation.py
+@@ -239,6 +239,8 @@ def _evaluate_parallel(env, policy, max_steps_per_clip, on_motion) -> list[dict]
+   expected_steps = (lengths - 1).cpu().tolist()
+   if min(expected_steps) < 1:
+     raise ValueError("Every motion needs at least two frames")
++  # MPS has no FP64: keep the float64 accumulators on the host there.
++  totals = "cpu" if torch.device(device).type == "mps" else device
+   rows = []
+   for start in range(0, len(env.library.names), width):
+     count = min(width, len(env.library.names) - start)
+@@ -254,9 +256,9 @@ def _evaluate_parallel(env, policy, max_steps_per_clip, on_motion) -> list[dict]
+     if max_steps_per_clip is not None:
+       horizons = horizons.clamp_max(max_steps_per_clip)
+     active = torch.arange(width, device=device) < count
+-    reward_sum = torch.zeros(width, dtype=torch.float64, device=device)
++    reward_sum = torch.zeros(width, dtype=torch.float64, device=totals)
+     error_sums = torch.zeros(
+-      width, len(ERROR_METRICS), dtype=torch.float64, device=device
++      width, len(ERROR_METRICS), dtype=torch.float64, device=totals
+     )
+     steps = torch.zeros(width, dtype=torch.long, device=device)
+     first_failure = torch.zeros_like(steps)
+@@ -271,9 +273,9 @@ def _evaluate_parallel(env, policy, max_steps_per_clip, on_motion) -> list[dict]
+       inputs, reward, terminal, cutoff, extras = env.step(action)
+       metrics = extras["metrics"]
+       invalid_reward |= active & ~torch.isfinite(reward)
+-      reward_sum += torch.where(active, reward, 0.0).double()
++      reward_sum += torch.where(active, reward, 0.0).to(totals).double()
+       errors = torch.stack([metrics[key] for key in ERROR_METRICS], -1)
+-      error_sums += torch.where(active[:, None], errors, 0.0).double()
++      error_sums += torch.where(active[:, None], errors, 0.0).to(totals).double()
+       steps += active.long()
+       height = metrics.get("height_failure", torch.zeros_like(active))
+       tilt = metrics.get("tilt_failure", torch.zeros_like(active))
+@@ -294,16 +296,19 @@ def _evaluate_parallel(env, policy, max_steps_per_clip, on_motion) -> list[dict]
+     # One small device-to-host copy per batch, rather than one per scalar/step.
+     results = (
+       torch.cat(
+-        (
+-          reward_sum[:, None],
+-          steps[:, None],
+-          terminated[:, None],
+-          truncated[:, None],
+-          timed_out[:, None],
+-          first_failure[:, None],
+-          failures,
+-          error_sums,
+-        ),
++        [
++          part.to(totals)
++          for part in (
++            reward_sum[:, None],
++            steps[:, None],
++            terminated[:, None],
++            truncated[:, None],
++            timed_out[:, None],
++            first_failure[:, None],
++            failures,
++            error_sums,
++          )
++        ],
+         -1,
+       )[:count]
+       .cpu()
+diff --git a/src/tasks/supermimic/rl/imagination.py b/src/tasks/supermimic/rl/imagination.py
+index 67b03a5..6accfc7 100644
+--- a/src/tasks/supermimic/rl/imagination.py
++++ b/src/tasks/supermimic/rl/imagination.py
+@@ -46,6 +46,11 @@ def critic_loss(values: Tensor, targets: Tensor, mask: Tensor) -> Tensor:
+   # FP32 intermediate squares/reductions can overflow even when the final batch
+   # mean fits FP32. Keep the same objective and gradients, using FP64 arithmetic
+   # until the scalar is formed; genuinely unrepresentable losses still fail.
++  if error.device.type == "mps":
++    # No FP64 on MPS: divide by the largest error first, so every square and sum
++    # stays at most the trajectory length; the detached scale keeps the gradients.
++    scale = error.detach().abs().amax().clamp_min(1.0)
++    return ((error / scale).square().sum(dim=1).mean() * scale.square()).to(values.dtype)
+   return error.double().square().sum(dim=1).mean().to(values.dtype)
+ 
+ 
+diff --git a/src/tasks/supermimic/rl/online_training.py b/src/tasks/supermimic/rl/online_training.py
+index 38e3d99..2a4805c 100644
+--- a/src/tasks/supermimic/rl/online_training.py
++++ b/src/tasks/supermimic/rl/online_training.py
+@@ -28,6 +28,7 @@ def rng_state() -> dict:
+     "numpy": (numpy[0], numpy[1].tolist(), *numpy[2:]),
+     "torch": torch.get_rng_state(),
+     "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else [],
++    "mps": torch.mps.get_rng_state() if torch.backends.mps.is_available() else None,
+   }
+ 
+ 
+@@ -38,6 +39,8 @@ def restore_rng(state: dict) -> None:
+   torch.set_rng_state(state["torch"].cpu())
+   if state["cuda"] and torch.cuda.is_available():
+     torch.cuda.set_rng_state_all([value.cpu() for value in state["cuda"]])
++  if state.get("mps") is not None and torch.backends.mps.is_available():
++    torch.mps.set_rng_state(state["mps"].cpu())
+ 
+ 
+ def simulation_parameters(env) -> dict:
+@@ -58,13 +61,26 @@ def simulation_parameters(env) -> dict:
+   }
+ 
+ 
++def _fp64_capable(tensor):
++  return tensor.cpu() if tensor.device.type == "mps" else tensor
++
++
+ def checked_step(
+   loss, module, optimizer, *, element_clip: float | None = None
+ ) -> float:
++  checked_backward(loss, module, optimizer)
++  return clipped_step(module, optimizer, element_clip=element_clip)
++
++
++def checked_backward(loss, module, optimizer) -> None:
++  """Accumulate gradients of a finite loss; clears them and raises otherwise."""
+   if not torch.isfinite(loss):
+     optimizer.zero_grad(set_to_none=True)
+     raise FloatingPointError(f"Nonfinite training loss in {type(module).__name__}")
+   loss.backward()
++
++
++def clipped_step(module, optimizer, *, element_clip: float | None = None) -> float:
+   parameters = [p for p in module.parameters() if p.grad is not None]
+   try:
+     norm = torch.nn.utils.clip_grad_norm_(parameters, 1.0, error_if_nonfinite=True)
+@@ -87,9 +103,13 @@ def checked_step(
+         "backward operation; check world-model rollout and critic divergence."
+       ) from None
+     with torch.no_grad():
++      # MPS has no FP64: this rare path computes the norms from host copies.
+       norm = torch.linalg.vector_norm(
+         torch.stack(
+-          [torch.linalg.vector_norm(p.grad, dtype=torch.float64) for p in parameters]
++          [
++            torch.linalg.vector_norm(_fp64_capable(p.grad), dtype=torch.float64)
++            for p in parameters
++          ]
+         )
+       )
+       if not torch.isfinite(norm):
+@@ -99,7 +119,7 @@ def checked_step(
+         ) from None
+       scale = (1.0 / (norm + 1e-6)).clamp(max=1.0)
+       for parameter in parameters:
+-        parameter.grad.mul_(scale.to(parameter.grad.dtype))
++        parameter.grad.mul_(scale.to(parameter.grad.dtype).to(parameter.grad.device))
+   if element_clip is not None:
+     for parameter in module.parameters():
+       if parameter.grad is not None:
+@@ -110,11 +130,23 @@ def checked_step(
+ 
+ class OnlineTrainer:
+   def __init__(
+-    self, env, metadata: dict, config: OnlineConfig, *, total_iterations: int = 1000
++    self,
++    env,
++    metadata: dict,
++    config: OnlineConfig,
++    *,
++    total_iterations: int = 1000,
++    policy_microbatch_size: int | None = None,
+   ):
+     if total_iterations < 1:
+       raise ValueError("total_iterations must be positive")
++    if policy_microbatch_size is not None and policy_microbatch_size < 1:
++      raise ValueError("policy_microbatch_size must be positive")
+     self.total_iterations = total_iterations
++    # Execution only, not a training setting: the actor update imagines the
++    # policy batch in slices of this many trajectories and sums their gradients
++    # before one optimizer step, so only one slice's graph is held at a time.
++    self.policy_microbatch_size = policy_microbatch_size
+     if env.num_envs != config.num_envs:
+       raise ValueError("Environment count differs from online configuration")
+     self.env, self.metadata, self.config = env, metadata, config
+@@ -307,6 +339,52 @@ class OnlineTrainer:
+     self.world_optimizer.zero_grad(set_to_none=True)
+     return {"wm_" + key: value / counts[key] for key, value in totals.items()}
+ 
++  def _imagine_in_slices(self, starts: dict) -> dict:
++    """The actor objective of one policy batch, imagined policy_microbatch_size at a time.
++
++    The objective is a mean over independent trajectories, so the weighted sum of
++    the slice gradients is the full-batch gradient; clipping and the optimizer
++    step follow once, on the sum. Sensor noise is drawn slice by slice from the
++    same generator. Returns the detached tensors the critic update reads and the
++    objectives as floats.
++    """
++    cfg = self.config
++    total = cfg.policy_batch_size
++    floats = dict.fromkeys(("objective", "reward_objective", "bootstrap_objective"), 0.0)
++    kept = {key: [] for key in ("rewards", "continuation", "values", "critic_features", "mask", "survival")}
++    raw_value_max, above_cap = None, 0.0
++    for offset in range(0, total, self.policy_microbatch_size):
++      part = {
++        key: value[offset : offset + self.policy_microbatch_size] for key, value in starts.items()
++      }
++      weight = len(part["state"]) / total
++      trajectory = imagine(
++        self.actor,
++        self.world,
++        self.critic,
++        self.env.library,
++        part,
++        horizon=cfg.horizon,
++        gamma=cfg.gamma,
++        generator=self.imagination_rng,
++        kernels=self.kernels,
++      )
++      checked_backward(-trajectory["objective"] * weight, self.actor, self.actor_optimizer)
++      for key in floats:
++        floats[key] += weight * float(trajectory[key].detach())
++      for key, values in kept.items():
++        values.append(trajectory[key].detach())
++      chunk_max = trajectory["critic_raw_value_max"]
++      raw_value_max = chunk_max if raw_value_max is None else raw_value_max.maximum(chunk_max)
++      above_cap = above_cap + weight * trajectory["critic_value_above_cap_fraction"]
++      del trajectory
++    return {
++      **floats,
++      **{key: torch.cat(values) for key, values in kept.items()},
++      "critic_raw_value_max": raw_value_max,
++      "critic_value_above_cap_fraction": above_cap,
++    }
++
+   def update_policy(self) -> dict:
+     self.phase = "actor"
+     cfg = self.config
+@@ -319,26 +397,33 @@ class OnlineTrainer:
+     self.actor_optimizer.zero_grad(set_to_none=True)
+     self.critic_optimizer.zero_grad(set_to_none=True)
+     with frozen_parameters(self.world, self.critic):
+-      trajectory = imagine(
+-        self.actor,
+-        self.world,
+-        self.critic,
+-        self.env.library,
+-        starts,
+-        horizon=cfg.horizon,
+-        gamma=cfg.gamma,
+-        generator=self.imagination_rng,
+-        kernels=self.kernels,
+-      )
+-      objective = float(trajectory["objective"].detach())
+-      reward_objective = float(trajectory["reward_objective"].detach())
+-      bootstrap_objective = float(trajectory["bootstrap_objective"].detach())
+-      actor_norm = checked_step(
+-        -trajectory["objective"],
+-        self.actor,
+-        self.actor_optimizer,
+-        element_clip=0.1,
+-      )
++      if (self.policy_microbatch_size or cfg.policy_batch_size) >= cfg.policy_batch_size:
++        trajectory = imagine(
++          self.actor,
++          self.world,
++          self.critic,
++          self.env.library,
++          starts,
++          horizon=cfg.horizon,
++          gamma=cfg.gamma,
++          generator=self.imagination_rng,
++          kernels=self.kernels,
++        )
++        objective = float(trajectory["objective"].detach())
++        reward_objective = float(trajectory["reward_objective"].detach())
++        bootstrap_objective = float(trajectory["bootstrap_objective"].detach())
++        actor_norm = checked_step(
++          -trajectory["objective"],
++          self.actor,
++          self.actor_optimizer,
++          element_clip=0.1,
++        )
++      else:
++        trajectory = self._imagine_in_slices(starts)
++        objective = trajectory["objective"]
++        reward_objective = trajectory["reward_objective"]
++        bootstrap_objective = trajectory["bootstrap_objective"]
++        actor_norm = clipped_step(self.actor, self.actor_optimizer, element_clip=0.1)
+     self.actor_updates += 1
+     # Targets and critic data come from this one rollout, before any critic fit.
+     targets = self.kernels.gae(
+@@ -481,6 +566,9 @@ class OnlineTrainer:
+       record["peak_gpu_memory_gib"] = (
+         torch.cuda.max_memory_allocated(self.device) / 2**30
+       )
++    elif self.device.startswith("mps"):
++      # Unified memory: the Metal driver's total shows when training nears swap.
++      record["mps_driver_memory_gib"] = torch.mps.driver_allocated_memory() / 2**30
+     return record
+ 
+   def diagnostics(self):
+diff --git a/src/tasks/supermimic/env_backend.py b/src/tasks/supermimic/env_backend.py
+new file mode 100644
+index 0000000..82c6011
+--- /dev/null
++++ b/src/tasks/supermimic/env_backend.py
+@@ -0,0 +1,54 @@
++"""Simulator backend selection for training and evaluation scripts.
++
++mjlab: SuperMimicEnv on mjlab / MuJoCo Warp (CUDA, or Warp's CPU device).
++mujoco-cpu: the same task on batched C MuJoCo threads (macmimic_sim.supermimic_env),
++  stepping the exact model mjlab compiles; for Apple silicon, where Warp has no GPU
++  device. It is headless and needs the macmimic workspace package installed.
++Both expose the same environment interface, transitions and simulation metadata,
++so checkpoints are interchangeable.
++"""
++
++BACKENDS = ("mjlab", "mujoco-cpu")
++
++
++def add_env_backend_arguments(parser) -> None:
++  parser.add_argument(
++    "--env-backend",
++    choices=BACKENDS,
++    default="mjlab",
++    help="Simulator: mjlab (MuJoCo Warp) or mujoco-cpu (C MuJoCo threads, headless)",
++  )
++  parser.add_argument(
++    "--sim-threads",
++    type=int,
++    help="mujoco-cpu only: simulation threads (default: the backend's measured best)",
++  )
++
++
++def validate_env_backend_arguments(parser, args) -> None:
++  if args.sim_threads is not None:
++    if args.env_backend != "mujoco-cpu":
++      parser.error("--sim-threads applies to --env-backend mujoco-cpu only")
++    if args.sim_threads < 1:
++      parser.error("--sim-threads must be positive")
++
++
++def make_env(backend: str, config, device: str, *, library=None, threads=None):
++  if backend == "mjlab":
++    from .env import SuperMimicEnv
++
++    return SuperMimicEnv(config, device=device, library=library)
++  if backend == "mujoco-cpu":
++    try:
++      from macmimic_sim.supermimic_env import MacSuperMimicEnv
++    except ImportError as error:
++      raise RuntimeError(
++        "--env-backend mujoco-cpu needs the macmimic workspace package (macmimic_sim)"
++      ) from error
++    return MacSuperMimicEnv(config, device=device, library=library, threads=threads)
++  raise ValueError(f"Unknown simulator backend {backend!r}; expected one of {BACKENDS}")
++
++
++def physics_backend(env) -> str:
++  """Label recorded in run configurations."""
++  return getattr(env, "backend", "mujoco_warp")

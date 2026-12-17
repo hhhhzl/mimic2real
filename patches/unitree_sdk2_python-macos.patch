@@ -1,0 +1,103 @@
+diff --git a/unitree_sdk2py/utils/crc.py b/unitree_sdk2py/utils/crc.py
+index c250706..6c713ec 100644
+--- a/unitree_sdk2py/utils/crc.py
++++ b/unitree_sdk2py/utils/crc.py
+@@ -9,6 +9,7 @@ from ..idl.unitree_go.msg.dds_ import LowState_
+ from ..idl.unitree_hg.msg.dds_ import LowCmd_ as HGLowCmd_
+ from ..idl.unitree_hg.msg.dds_ import LowState_ as HGLowState_
+ import ctypes
++import zlib
+ import os
+ import platform
+ 
+@@ -221,8 +222,17 @@ class CRC(Singleton):
+         crc=self.crc_lib.crc32_core(uint32_array, length)
+         return crc
+ 
++    def _crc_zlib(self, data):
++        # The same CRC as _crc_py (poly 0x04C11DB7, init 0xFFFFFFFF, MSB first, no final
++        # xor), computed with zlib's reflected CRC-32 on bit-reversed bytes.
++        raw = struct.pack(f">{len(data)}I", *data).translate(_BIT_REVERSED_BYTES)
++        return int(f"{zlib.crc32(raw) ^ 0xFFFFFFFF:032b}"[::-1], 2)
++
+     def __Crc32(self, data):
+         if self.platform == "Linux":
+             return self._crc_ctypes(data)
+         else:
+-            return self._crc_py(data)
++            return self._crc_zlib(data)
++
++
++_BIT_REVERSED_BYTES = bytes(int(f"{i:08b}"[::-1], 2) for i in range(256))
+diff --git a/unitree_sdk2py/utils/thread.py b/unitree_sdk2py/utils/thread.py
+index f17cf4e..39f2da6 100644
+--- a/unitree_sdk2py/utils/thread.py
++++ b/unitree_sdk2py/utils/thread.py
+@@ -4,9 +4,30 @@ import errno
+ import ctypes
+ import struct
+ import threading
++import time
+ 
+ from .future import Future
+-from .timerfd import *
++
++try:
++    from .timerfd import *
++    HAVE_TIMERFD = True
++except AttributeError:  # timerfd is Linux-only; RecurrentThread falls back to a sleep loop
++    HAVE_TIMERFD = False
++
++def sleep_until(deadline: float, slice_s: float = 0.002, spin_s: float = 0.0005):
++    """Sleep until a time.monotonic() deadline in short slices.
++
++    macOS lets a timer fire late by a fraction of its duration (a 20 ms sleep often
++    wakes ~5 ms late, more on battery); short sleeps keep that error under a millisecond.
++    """
++    while True:
++        remaining = deadline - time.monotonic()
++        if remaining <= spin_s:
++            break
++        time.sleep(min(slice_s, remaining - spin_s))
++    while time.monotonic() < deadline:
++        pass
++
+ 
+ class Thread(Future):
+     def __init__(self, target = None, name = None, args = (), kwargs = None):
+@@ -44,8 +65,10 @@ class RecurrentThread(Thread):
+ 
+         if interval is None or interval <= 0.0:
+             super().__init__(target=self.__LoopFunc_0, name=name)
+-        else:
++        elif HAVE_TIMERFD:
+             super().__init__(target=self.__LoopFunc, name=name)
++        else:
++            super().__init__(target=self.__LoopFuncSleep, name=name)
+ 
+     def Wait(self, timeout: float = None):
+         self.__quit = True
+@@ -73,6 +96,23 @@ class RecurrentThread(Thread):
+ 
+         os.close(tfd)
+     
++    def __LoopFuncSleep(self):
++        # Fixed-rate loop on a monotonic deadline. Like a timerfd, an overrun runs the
++        # next call immediately once instead of bursting to catch up.
++        deadline = time.monotonic()
++        while not self.__quit:
++            try:
++                self.__loopTarget(*self.__loopArgs, **self.__loopKwargs)
++            except:
++                info = sys.exc_info()
++                print(f"[RecurrentThread] target func raise exception: name={info[0].__name__}, args={str(info[1].args)}")
++
++            deadline += self.__inter
++            if deadline > time.monotonic():
++                sleep_until(deadline)
++            else:
++                deadline = time.monotonic()
++
+     def __LoopFunc_0(self):
+         while not self.__quit:
+             try:
