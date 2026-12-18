@@ -1,7 +1,7 @@
 """Headless G1 29-DoF simulator that speaks the robot's low-level DDS interface.
 
 It stands in for the real robot on the loopback interface, so deployment code
-(RoboJuDo-Plus UnitreeEnv, supermimic_deploy) runs unchanged against it:
+(tools/run_robot.py, supermimic_deploy) runs unchanged against it:
   * publishes rt/lowstate (unitree_hg LowState_) every physics step, 500 Hz by
     default, with tick, pelvis IMU, motor feedback, wireless-remote buttons and a
     valid CRC;

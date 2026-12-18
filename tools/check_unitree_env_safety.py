@@ -1,6 +1,6 @@
-"""Check the safety behaviour of RoboJuDo-Plus's Python UnitreeEnv against the DDS simulator.
+"""Check the safety behaviour of mimic2real's UnitreeSdkEnv against the DDS simulator.
 
-Starts tools/unitree_dds_sim.py on the loopback interface, builds UnitreeEnv from a
+Starts tools/unitree_dds_sim.py on the loopback interface, builds UnitreeSdkEnv from a
 hardware config, and watches rt/lowcmd independently to verify what actually goes
 out on the wire:
   * the motion-control service is released before commands are sent;
@@ -113,8 +113,10 @@ def main():
 
 def run_checks(args, checks: Checks):
     from robojudo.config.config_manager import ConfigManager
-    from robojudo.environment.unitree_env import UnitreeEnv
     from unitree_sdk2py.core.channel import ChannelFactoryInitialize
+
+    import mimic2real.deploy.g1_supermimic_cfg  # noqa: F401  (registers the configs)
+    from mimic2real.deploy.unitree_env import UnitreeSdkEnv
 
     cfg = ConfigManager(config_name=args.config).get_cfg()
     cfg.env.unitree.net_if = args.interface
@@ -123,7 +125,7 @@ def run_checks(args, checks: Checks):
     monitor = CommandMonitor()
     time.sleep(0.5)
 
-    env = UnitreeEnv(cfg_env=cfg.env)
+    env = UnitreeSdkEnv(cfg_env=cfg.env)
     checks.check("connects and reads LowState", env.low_state is not None and env.low_state.tick > 0,
                  f"tick {env.low_state.tick}")
     first = monitor.since(0.0)

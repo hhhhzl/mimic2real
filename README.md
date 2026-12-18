@@ -18,15 +18,16 @@ mimic2real/
   mimic2real/          Python package
     upstream.py            third_party locations and import access to supermimic_mjlab
     backends/mujoco_cpu/   training simulator: model export, batched CPU MuJoCo, SuperMimicEnv on it
+    deploy/                RoboJuDo-Plus additions: robot environment for macOS, G1 SuperMimic configs
   tools/               command-line tools: data, parity checks, benchmarks, deployment checks
   tests/               pytest checks of the CPU environment and the learner on MPS
-  patches/             local changes to the third-party checkouts, one patch per checkout
+  patches/             local changes to two of the third-party checkouts
   assets/              exported training model (<robot>_supermimic.mjb, .json)
   data/                LAFAN1 CSVs, generated clips, parity recordings (not tracked)
   outputs/             robot logs, DDS simulator runs, comparisons (not tracked)
   third_party/         upstream checkouts as git submodules (see .gitmodules)
     supermimic_mjlab/      training code; local branch `mac` with patches/supermimic_mjlab-mac.patch
-    RoboJuDo-Plus/         deployment framework; local branch `mac` with patches/RoboJuDo-Plus-mac.patch
+    RoboJuDo-Plus/         deployment framework, unmodified
     supermimic_deploy/     reference 29-DoF hardware deployment
     unitree_sdk2_python/   robot DDS SDK; local branch `mac` with patches/unitree_sdk2_python-macos.patch
     unitree_mujoco/        G1 29-DoF robot model for the DDS simulator
@@ -36,8 +37,11 @@ mimic2real/
   .venv-deploy/        deployment environment (RoboJuDo-Plus requirements)
 ```
 
-Each submodule points at the upstream commit below. The local changes are not committed in the
-checkouts; they live in `patches/` and are applied on a local branch `mac` during setup.
+Each submodule points at the upstream commit below. supermimic_mjlab and unitree_sdk2_python need
+changes inside their own code. These are not committed in the checkouts: they live in `patches/` and
+are applied on a local branch `mac` during setup. `.gitmodules` sets `ignore = dirty` for both, so
+`git status` here does not list them. After editing either checkout, run `python tools/save_patches.py`;
+`tests/test_patches.py` fails while a patch is out of date. The other checkouts stay unmodified.
 
 | checkout | source | commit |
 |---|---|---|
@@ -51,12 +55,12 @@ checkouts; they live in `patches/` and are applied on a local branch `mac` durin
 ## Setup
 
 ```bash
-# upstream checkouts (third_party/), then the local changes on a branch `mac`
+# upstream checkouts (third_party/), then the local training changes on a branch `mac`
 git submodule update --init
 git -C third_party/supermimic_mjlab switch -c mac
 git -C third_party/supermimic_mjlab apply ../../patches/supermimic_mjlab-mac.patch
-git -C third_party/RoboJuDo-Plus switch -c mac
-git -C third_party/RoboJuDo-Plus apply ../../patches/RoboJuDo-Plus-mac.patch
+# macOS only: upstream has terrain.STL and terrain.stl, and the disk can hold just one of them
+git -C third_party/unitree_mujoco update-index --skip-worktree unitree_robots/go2w/assets/terrain.STL
 
 # training environment; environments sit in *.nosync folders behind symlinks (see Notes)
 uv venv .venv.nosync --python 3.12 && ln -s .venv.nosync .venv
@@ -78,6 +82,7 @@ git -C third_party/RoboJuDo-Plus/third_party/mujoco_viewer apply ../patches/mujo
 uv venv .venv-deploy.nosync --python 3.12 && ln -s .venv-deploy.nosync .venv-deploy
 VIRTUAL_ENV=.venv-deploy uv pip install -r third_party/RoboJuDo-Plus/requirements.txt mujoco==4.1.0 torch==2.15.0
 VIRTUAL_ENV=.venv-deploy uv pip install -e third_party/RoboJuDo-Plus -e third_party/RoboJuDo-Plus/third_party/mujoco_viewer
+VIRTUAL_ENV=.venv-deploy uv pip install --no-deps -e .
 
 # robot communication: CycloneDDS 0.10.2 from source, unitree_sdk2_python with the macOS patch
 tools/install_dds_macos.sh
@@ -90,7 +95,7 @@ tools/install_dds_macos.sh
 The released checkpoint `third_party/supermimic_mjlab/checkpoints/best/policy_best.pt` is part
 of the supermimic_mjlab checkout. Do not use `git submodule update --recursive`: it would also
 clone RoboJuDo-Plus's C++ packages, which are not used here. After moving a checkout, reinstall
-the editable packages of `.venv-deploy` (the two `uv pip install -e` lines above and
+the editable packages of `.venv-deploy` (the `uv pip install ... -e` lines above and
 `tools/install_dds_macos.sh`, which rebuilds the CycloneDDS binding for the new location).
 
 ## Tools
@@ -106,14 +111,16 @@ the editable packages of `.venv-deploy` (the two `uv pip install -e` lines above
 | `python tools/check_env_replay.py` | write library frames into the CPU environment and compare the tracked bodies it reports (pass: < 1e-4) |
 | `python tools/check_env_parity.py` | replay the recorded actions through the CPU environment's own action path and report drift from Warp |
 | `python tools/bench_env_throughput.py --device mps\|cpu` | environment steps per second with training settings, physics vs task-math split |
-| `.venv/bin/python -m pytest tests` | environment, MPS learner and sliced actor update checks (about 1 min) |
-| `.venv-deploy/bin/python tools/robojudo_headless_sim.py -c <config> [--checkpoint <pt>] [--motion <clip>] [--steps N]` | run a RoboJuDo-Plus simulation config without a window; prints a JSON report on stdout (checkpoint iteration, reference width, actor widths, fall step, tracking error, pelvis and foot travel against the reference, PD targets beyond the joint limits sampled the way the robot log samples them, step time) and exits 1 on a fall, with the training failure test. `--clamp-targets` clamps PD targets to the joint limits as `UnitreeEnv` does on the robot; training and RoboJuDo's MuJoCo sim do not |
+| `.venv/bin/python -m pytest tests` | environment, MPS learner, sliced actor update and saved-patch checks (about 1 min) |
+| `.venv-deploy/bin/python tools/robojudo_headless_sim.py -c <config> [--checkpoint <pt>] [--motion <clip>] [--steps N]` | run a RoboJuDo-Plus simulation config without a window; prints a JSON report on stdout (checkpoint iteration, reference width, actor widths, fall step, tracking error, pelvis and foot travel against the reference, PD targets beyond the joint limits sampled the way the robot log samples them, step time) and exits 1 on a fall, with the training failure test. `--clamp-targets` clamps PD targets to the joint limits as `UnitreeSdkEnv` does on the robot; training and RoboJuDo's MuJoCo sim do not |
 | `tools/install_dds_macos.sh` | build CycloneDDS, install unitree_sdk2_python with the macOS patch into `.venv-deploy`, verify both |
 | `.venv-deploy/bin/python tools/unitree_dds_sim.py` | headless G1 that speaks the robot's low-level DDS interface on `lo0` (see below) |
 | `.venv-deploy/bin/python tools/watch_robot_state.py --interface <if>` | read-only first check on the robot: subscribes to LowState, never sends LowCmd; prints rate, gaps, CRC rejects, mode_machine, IMU, motor temperatures and errors, joints at their limits, remote buttons and the motion-switcher mode |
 | `.venv/bin/python tools/make_hold_clip.py <clip> --end <s> [--hold <s>]` | cut a reference clip where it stands still and hold that frame, so a run can stop partway (e.g. `walk1_subject1 --end 12`: 3.5 m forward, then standing) |
 | `.venv/bin/python tools/make_synthetic_clip.py squat\|sway [--reps N] [--depth m] [--shift m]` | build an in-place clip that LAFAN1 lacks: squats, or a sideways weight shift; feet fixed and flat, centre of mass over the feet, starting and ending in the deploy default pose; writes `data/motions/synthetic_<mode>.npz` and prints foot drift, joint-limit margin and support margin |
-| `.venv-deploy/bin/python tools/check_unitree_env_safety.py` | drive RoboJuDo-Plus `UnitreeEnv` against the DDS simulator and check every command mode and watchdog (16 checks) |
+| `.venv-deploy/bin/python tools/run_robot.py -c <config> --net-if <if> [--motion <clip>]` | run a RoboJuDo-Plus pipeline on the robot or the DDS simulator (see "Controlling the robot from this Mac") |
+| `python tools/save_patches.py [--check]` | save the local changes of supermimic_mjlab and unitree_sdk2_python to `patches/`, or check that they are saved |
+| `.venv-deploy/bin/python tools/check_unitree_env_safety.py` | drive `UnitreeSdkEnv` against the DDS simulator and check every command mode and watchdog (16 checks) |
 | `.venv-deploy/bin/python tools/check_deploy_on_dds_sim.py --stack robojudo\|kyrie` | run a whole real-robot program against the DDS simulator with a scripted operator: start, default pose, policy, gantry release, stop. Logs and JSON summary in `outputs/sim_runs/` |
 
 ## Reference measurements (MacBook Pro M2, 10-core GPU, 16 GB)
@@ -185,7 +192,7 @@ horizon, replay capacity per environment, iterations, observation and reference 
 so the checkpoint loads in RoboJuDo-Plus like the released one: same kind, schema, reference
 schema (`full_body_268`, 2680 wide), torso-anchor input, actor widths, and 30 actor tensors with
 the same names, shapes and dtypes. The run took 33.9 h; results are in "Reference
-measurements". RoboJuDo-Plus configs `g1_supermimic_motion_mac` (simulation) and
+measurements". The configs `g1_supermimic_motion_mac` (simulation) and
 `g1_supermimic_motion_real_mac` (robot) use its `policy_best.pt`. The run's `config.json` records
 the manifest's absolute path from before the checkout moved into `third_party/`; the commands
 above pass `--manifest` explicitly.
@@ -225,17 +232,17 @@ Memory and time on this Mac (16 GB):
 
 ## Controlling the robot from this Mac
 
-Both RoboJuDo-Plus's Python `UnitreeEnv` and supermimic_deploy talk to the robot over DDS with
-unitree_sdk2_python. The C++ backend `UnitreeCppEnv` does not build on macOS.
+Both `UnitreeSdkEnv` (`mimic2real/deploy/unitree_env.py`) and supermimic_deploy talk to the robot
+over DDS with unitree_sdk2_python. RoboJuDo-Plus's C++ backend `UnitreeCppEnv` does not build on macOS.
 
 ```bash
 # robot connected by Ethernet; find the interface that has the 192.168.123.x address
 ifconfig | grep -B4 192.168.123
 # RoboJuDo-Plus remote: A passive, B damping, Y default pose, X policy, L1+R1+A stop
-.venv-deploy/bin/python third_party/RoboJuDo-Plus/scripts/run_pipeline.py -c g1_supermimic_motion_real --net-if en7
+.venv-deploy/bin/python tools/run_robot.py -c g1_supermimic_motion_real --net-if en7
 # another reference clip: a LAFAN1 name or a .npz path
-.venv-deploy/bin/python third_party/RoboJuDo-Plus/scripts/run_pipeline.py -c g1_supermimic_motion_real --net-if en7 --motion dance2_subject5
-.venv-deploy/bin/python third_party/RoboJuDo-Plus/scripts/run_pipeline.py -c g1_supermimic_motion_real_mac --net-if en7 --motion data/motions/synthetic_sway.npz
+.venv-deploy/bin/python tools/run_robot.py -c g1_supermimic_motion_real --net-if en7 --motion dance2_subject5
+.venv-deploy/bin/python tools/run_robot.py -c g1_supermimic_motion_real_mac --net-if en7 --motion data/motions/synthetic_sway.npz
 ```
 
 Before running on the robot:
@@ -253,15 +260,15 @@ Before running on the robot:
   more than 0.15 rad from the first frame, and the raised arms sag about 0.4 rad under PD,
   so expect it to refuse unless `--skip-start-pose-check` is given.
 
-What was changed for macOS, with the reason for each:
+What was added or changed for macOS, with the reason for each:
 
 | where | change | reason |
 |---|---|---|
 | `patches/unitree_sdk2_python-macos.patch` | `RecurrentThread` falls back to a deadline loop with sliced sleeps | the timerfd module is Linux-only, so the import fails |
 | same | CRC computed with zlib (same result) | the per-bit Python loop takes 1.1 ms per message, zlib takes 3.4 µs |
-| `patches/RoboJuDo-Plus-mac.patch`: `robojudo/environment/unitree_env.py` | rewritten to follow `UnitreeCppEnv`: writer thread at the control rate, passive / damping / position command modes, command watchdog, stale-state and non-finite checks, LowState CRC check, `mode_machine` from LowState, motion-switcher release | the old Python env lacked the four-mode pipeline API and every safety check |
-| same: `scripts/run_pipeline.py` | sliced sleep in the main loop; `gc.freeze()` after building the pipeline; `--net-if`; `--motion` | `time.sleep` wakes up to 25 ms late; full garbage collections paused the command writer for 20 to 70 ms |
-| same: `robojudo/config/g1/g1_supermimic_cfg.py` | `g1_supermimic_motion_real`: released checkpoint, four-mode remote mapping, 100 ms command and state timeouts | real-robot config for the Python env |
+| `mimic2real/deploy/unitree_env.py` | RoboJuDo-Plus's `UnitreeEnv` rewritten to follow `UnitreeCppEnv`: PD targets clamped to the joint limits, writer thread at the control rate, passive / damping / position command modes, command watchdog, stale-state and non-finite checks, LowState CRC check, `mode_machine` from LowState, motion-switcher release | the upstream Python env lacks the four-mode pipeline API and every safety check; its clamp is commented out |
+| `tools/run_robot.py` | RoboJuDo-Plus's `scripts/run_pipeline.py` with sliced sleep in the main loop; `gc.freeze()` after building the pipeline; `--net-if`; `--motion` | `time.sleep` wakes up to 25 ms late; full garbage collections paused the command writer for 20 to 70 ms |
+| `mimic2real/deploy/g1_supermimic_cfg.py` | `g1_supermimic_motion_real`: released checkpoint, four-mode remote mapping, 100 ms command and state timeouts | real-robot config for the Python env |
 | same | `g1_supermimic_motion_mac`, `g1_supermimic_motion_real_mac`: the same configs with the checkpoint trained on this Mac | |
 
 ### The DDS simulator
@@ -277,7 +284,7 @@ also a sim-to-sim check.
 .venv-deploy/bin/python tools/unitree_dds_sim.py --duration 600 --stdin-events
 #   y   x   band_off   l1+r1+a   quit
 # terminal 2: the controller, as on the robot
-.venv-deploy/bin/python third_party/RoboJuDo-Plus/scripts/run_pipeline.py -c g1_supermimic_motion_real --net-if lo0
+.venv-deploy/bin/python tools/run_robot.py -c g1_supermimic_motion_real --net-if lo0
 ```
 
 At exit it prints a JSON report: fall time, command rate and the longest gap per command kind,

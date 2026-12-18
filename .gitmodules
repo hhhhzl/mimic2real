@@ -2,6 +2,7 @@
 	path = third_party/supermimic_mjlab
 	url = https://github.com/Breezewrf/supermimic_mjlab.git
 	branch = main
+	ignore = dirty
 [submodule "third_party/RoboJuDo-Plus"]
 	path = third_party/RoboJuDo-Plus
 	url = https://github.com/chifongip/RoboJuDo-Plus.git
@@ -14,6 +15,7 @@
 	path = third_party/unitree_sdk2_python
 	url = https://github.com/unitreerobotics/unitree_sdk2_python.git
 	branch = master
+	ignore = dirty
 [submodule "third_party/unitree_mujoco"]
 	path = third_party/unitree_mujoco
 	url = https://github.com/unitreerobotics/unitree_mujoco.git

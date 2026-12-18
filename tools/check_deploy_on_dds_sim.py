@@ -5,7 +5,7 @@ remote. This script starts it, starts the deployment program unchanged on the lo
 interface, and acts as the operator: each button press waits until the program's log
 confirms the previous step, in the order a deployment uses.
 
-  robojudo  RoboJuDo-Plus scripts/run_pipeline.py -c <config> --net-if lo0
+  robojudo  tools/run_robot.py -c <config> --net-if lo0  (RoboJuDo-Plus pipeline)
             ready in PASSIVE_DEFAULT -> Y (ramp to default pose) -> ramp complete -> X (policy)
             -> release the band -> --run seconds -> L1+R1+A (shutdown, the program exits)
   kyrie     supermimic_deploy deploy_real.py --interface lo0 --robot g1-29dof --motion <clip>
@@ -49,8 +49,8 @@ def make_stack(args) -> Stack:
     python = sys.executable
     if args.stack == "robojudo":
         return Stack(
-            cwd=WORKSPACE / "third_party/RoboJuDo-Plus",
-            command=[python, "-u", "scripts/run_pipeline.py", "-c", args.config, "--net-if", args.interface]
+            cwd=WORKSPACE,
+            command=[python, "-u", "tools/run_robot.py", "-c", args.config, "--net-if", args.interface]
             + (["--motion", str(Path(args.motion).resolve()) if args.motion.endswith(".npz") else args.motion]
                if args.motion else []),
             steps=[

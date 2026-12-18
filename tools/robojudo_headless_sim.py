@@ -14,7 +14,7 @@ several checkpoints and clips can be compared under one configuration.
 A motion policy counts as fallen with the training failure test: pelvis height
 more than 0.25 m from the reference, or projected-gravity z more than 0.8 from
 the reference. Other policies use an absolute base height (--min-height).
-PD targets beyond the joint limits are counted the way the robot run sees them: UnitreeEnv
+PD targets beyond the joint limits are counted the way the robot run sees them: UnitreeSdkEnv
 clamps them on hardware and logs at most one "Clamped Unitree PD targets" line a second,
 while MuJoCo applies them unclamped, as in training. --clamp-targets clamps them here too.
 Exits non-zero on a fall or a non-finite state.
@@ -61,7 +61,7 @@ def main():
     parser.add_argument("--checkpoint", type=Path, help="policy checkpoint instead of the config's")
     parser.add_argument("--motion", help="LAFAN1 clip name or .npz path instead of the config's reference motion")
     parser.add_argument("--clamp-targets", action="store_true",
-                        help="clamp PD targets to the joint limits as UnitreeEnv does on the robot")
+                        help="clamp PD targets to the joint limits as UnitreeSdkEnv does on the robot")
     args = parser.parse_args()
 
     # RoboJuDo logs and prints to stdout; keep stdout for the report alone.
@@ -74,6 +74,8 @@ def main():
     mujoco_viewer.MujocoViewer = _HeadlessViewer
     import robojudo.pipeline
     from robojudo.config.config_manager import ConfigManager
+
+    import mimic2real.deploy.g1_supermimic_cfg  # noqa: F401  (registers the configs)
 
     cfg = ConfigManager(config_name=args.config).get_cfg()
     if not cfg.env.is_sim:
