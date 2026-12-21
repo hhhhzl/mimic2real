@@ -131,6 +131,31 @@ This is the upstream training command. Its authors report about 4 hours on an RT
 we have not run it ourselves. To deploy the result, copy its `policy_best.pt` to the Mac and point
 `MAC_POLICY` in [g1_supermimic_cfg.py](mimic2real/deploy/g1_supermimic_cfg.py) at it.
 
+**Several GPUs in one machine.** Our patch adds this, with one process per GPU. Apply it, then
+start the same run through torchrun. The environment count and batch sizes are per GPU, so for
+four GPUs divide them by four. The total is then the same as the single-GPU command, and the
+learning rate stays.
+
+```bash
+git switch -c mac && git apply ../../patches/supermimic_mjlab-mac.patch
+CUDA_VISIBLE_DEVICES=0,1,2,3 .venv/bin/torchrun --standalone --nproc-per-node 4 \
+  scripts/train_supermimic.py --robot g1_29dof --device cuda \
+  --reference-dim 2680 --world-prediction state_delta \
+  --actor-input-normalization --critic-input-normalization --world-model-normalization \
+  --motion-anchor-ori-b --amp none --no-compile --seed 0 \
+  --num-envs 1024 --capacity 1000 --warmup-steps 32 --wm-only-iters 0 \
+  --collect-steps 5 --updates-per-collect 2 --wm-batches 10 --wm-batch-size 512 \
+  --policy-batch-size 1024 --horizon 32 \
+  --critic-epochs 5 --critic-minibatches 4 --learning-rate 2e-4 \
+  --world-dims 2048 2048 2048 --actor-dims 2048 1024 512 256 --critic-dims 256 128 \
+  --iterations 15000 --eval-interval 1000 --checkpoint-interval 1000 \
+  --output outputs/supermimic/run_4gpu
+```
+
+On 16 GB cards, add `--policy-microbatch-size 256`. This has been tested only with two CPU
+processes, not yet on NVIDIA GPUs. How it works, and how to resume, is in
+[docs/training.md](docs/training.md#several-gpus-in-one-machine).
+
 ## 3. Sim2real
 
 Two sets of configs are ready to use:
@@ -227,7 +252,7 @@ and every measurement are in [docs/results.md](docs/results.md).
 
 | document | contents |
 |---|---|
-| [docs/training.md](docs/training.md) | resume, evaluate, memory and time on a Mac, differences from the official SuperMimic |
+| [docs/training.md](docs/training.md) | resume, evaluate, memory and time on a Mac, several GPUs, differences from the official SuperMimic |
 | [docs/deployment.md](docs/deployment.md) | robot checklist, macOS changes, the simulated robot |
 | [docs/results.md](docs/results.md) | robot log by log, sim-to-real gap, reference measurements |
 | [docs/development.md](docs/development.md) | repository layout, all tools, upstream versions and patches |

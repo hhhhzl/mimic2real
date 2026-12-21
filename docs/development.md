@@ -76,7 +76,7 @@ Tools marked "deploy" run with `.venv-deploy/bin/python`, the others with `.venv
 | `tools/check_open_loop_parity.py` | replay those actions in C MuJoCo on the exported model and report drift |
 | `tools/check_env_replay.py` | write library frames into the CPU environment and compare the tracked bodies it reports (pass: < 1e-4) |
 | `tools/check_env_parity.py` | replay the recorded actions through the CPU environment's own action path and report drift from Warp |
-| `-m pytest tests` | environment, MPS learner, sliced actor update and saved-patch checks (about 1 min) |
+| `-m pytest tests` | environment, MPS learner, sliced actor update, multi-process training and saved-patch checks (about 1 min) |
 
 **Benchmarks**
 

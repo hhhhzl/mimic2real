@@ -61,10 +61,16 @@ index ce040f3..2bfe3a5 100644
    live_viewer = None
    comparison = None
 diff --git a/scripts/train_supermimic.py b/scripts/train_supermimic.py
-index d3fd503..f45ea94 100644
+index d3fd503..b0c96d0 100644
 --- a/scripts/train_supermimic.py
 +++ b/scripts/train_supermimic.py
-@@ -21,6 +21,12 @@ from src.tasks.supermimic.config.task_cfg import (
+@@ -16,11 +16,18 @@ from src.tasks.supermimic.config.cli import (
+   add_robot_argument,
+   resolve_robot_arguments,
+ )
++from src.tasks.supermimic import distributed
+ from src.tasks.supermimic.config.rl_cfg import OnlineConfig
+ from src.tasks.supermimic.config.task_cfg import (
    FoundationConfig,
  )
  from src.tasks.supermimic.data.world_model_data import file_sha256
@@ -77,7 +83,7 @@ index d3fd503..f45ea94 100644
  from src.tasks.supermimic.models.kinematics import robot_metadata
  from src.tasks.supermimic.mdp.reset_sampler import ResetSampler
  from src.tasks.supermimic.models.policy import schema_for_dimension
-@@ -54,10 +60,17 @@ from src.tasks.supermimic.rl.training_runner import (
+@@ -54,10 +61,17 @@ from src.tasks.supermimic.rl.training_runner import (
  
  
  def evaluate_actor(
@@ -98,7 +104,7 @@ index d3fd503..f45ea94 100644
    if max_envs < 1:
      raise ValueError("Evaluation environment count must be positive")
    num_envs = (
-@@ -69,7 +82,8 @@ def evaluate_actor(
+@@ -69,7 +83,8 @@ def evaluate_actor(
    env = None
    try:
      actor.eval()
@@ -108,7 +114,7 @@ index d3fd503..f45ea94 100644
        FoundationConfig(
          robot=config.robot,
          manifest=manifest,
-@@ -83,8 +97,9 @@ def evaluate_actor(
+@@ -83,8 +98,9 @@ def evaluate_actor(
          relative_orientation=config.relative_orientation,
          motion_anchor_ori_b=config.motion_anchor_ori_b,
        ),
@@ -119,7 +125,21 @@ index d3fd503..f45ea94 100644
      )
      with tqdm(
        total=len(env.library.names),
-@@ -110,6 +125,7 @@ def main():
+@@ -100,6 +116,13 @@ def evaluate_actor(
+     restore_rng(saved_rng)
+ 
+ 
++class QuietConsole:
++  """Console for processes other than 0: they train and save, process 0 reports."""
++
++  def __getattr__(self, name):
++    return lambda *args, **kwargs: None
++
++
+ def main():
+   parser = argparse.ArgumentParser(description=__doc__)
+   add_robot_argument(parser)
+@@ -110,6 +133,7 @@ def main():
      help="CPU workers for NPZ loading and validation (default: 1, serial)",
    )
    parser.add_argument("--device", default="cuda:0")
@@ -127,7 +147,7 @@ index d3fd503..f45ea94 100644
    parser.add_argument("--output", type=Path)
    parser.add_argument("--resume", type=Path)
    parser.add_argument(
-@@ -197,6 +213,12 @@ def main():
+@@ -197,6 +221,19 @@ def main():
      help="Debug only: explicitly label limited evaluations",
    )
    parser.add_argument("--cpu-threads", type=int, default=4)
@@ -137,10 +157,17 @@ index d3fd503..f45ea94 100644
 +    help="Imagine the policy batch this many trajectories at a time and sum their "
 +    "gradients before one actor step: same update, less memory (default: whole batch)",
 +  )
++  parser.add_argument(
++    "--distributed-timeout-minutes",
++    type=float,
++    default=120.0,
++    help="With several processes (torchrun): how long the others wait while process 0 "
++    "evaluates or saves (default: 120)",
++  )
    parser.add_argument(
      "--detect-anomaly",
      action="store_true",
-@@ -224,6 +246,7 @@ def main():
+@@ -224,6 +261,7 @@ def main():
    args = parser.parse_args()
    resolve_robot_arguments(args, parser)
    validate_logging_arguments(parser, args)
@@ -148,7 +175,7 @@ index d3fd503..f45ea94 100644
    if min(
      args.iterations,
      args.eval_interval,
-@@ -234,10 +257,14 @@ def main():
+@@ -234,15 +272,33 @@ def main():
      args.cpu_threads,
    ) < 1 or (args.evaluation_limit is not None and args.evaluation_limit < 1):
      parser.error("Counts must be positive")
@@ -160,10 +187,63 @@ index d3fd503..f45ea94 100644
      parser.error("CUDA is not visible to this Python process")
 +  if args.device.startswith("mps") and not torch.backends.mps.is_available():
 +    parser.error("MPS is not available to this Python process")
++  if args.distributed_timeout_minutes <= 0:
++    parser.error("--distributed-timeout-minutes must be positive")
++  if distributed.requested():
++    try:
++      args.device = distributed.initialize(args.device, args.distributed_timeout_minutes)
++    except ValueError as error:
++      parser.error(str(error))
++  main_process = distributed.is_main()
    torch.set_num_threads(args.cpu_threads)
    torch.backends.cuda.matmul.allow_tf32 = True
    torch.autograd.set_detect_anomaly(args.detect_anomaly)
-@@ -321,9 +348,8 @@ def main():
++  # Each process resumes from its own file: last.pt for process 0, last.rankN.pt for the others.
++  resume_path = distributed.rank_path(args.resume) if args.resume else None
++  if resume_path is not None and not resume_path.is_file():
++    parser.error(
++      f"{resume_path} is missing; resume with the number of processes that saved {args.resume.name}"
++    )
+   saved = (
+-    torch.load(args.resume, map_location="cpu", weights_only=True)
++    torch.load(resume_path, map_location="cpu", weights_only=True)
+     if args.resume
+     else None
+   )
+@@ -252,6 +308,11 @@ def main():
+     parser.error(
+       "--resume requires a full online training checkpoint (last.pt); policy weights cannot resume training"
+     )
++  if saved and saved.get("processes", 1) != distributed.world_size():
++    parser.error(
++      f"{args.resume.name} was saved by {saved.get('processes', 1)} process(es); "
++      "resume with the same number"
++    )
+   if saved:
+     if saved.get("sampler", {}).get("schema_version") not in ResetSampler.SUPPORTED_SCHEMAS:
+       parser.error(
+@@ -313,39 +374,50 @@ def main():
+   if args.resume:
+     if output.resolve() != args.resume.resolve().parent:
+       parser.error("Resume into the checkpoint's existing output directory")
+-  elif output.exists():
++  elif output.exists() and main_process:
+     parser.error("Output exists; choose a new directory or use --resume")
+-  output.mkdir(parents=True, exist_ok=bool(saved))
+-  console = ConsoleReporter(args.iterations, args.log_format)
++  if main_process:
++    output.mkdir(parents=True, exist_ok=bool(saved))
++  distributed.barrier()
++  console = (
++    ConsoleReporter(args.iterations, args.log_format) if main_process else QuietConsole()
++  )
+   console.message(f"Initializing simulation; details: {output / 'simulator.log'}")
++  if distributed.world_size() > 1:
++    console.message(
++      f"{distributed.world_size()} processes, each with {config.num_envs} environments, "
++      f"a policy batch of {config.policy_batch_size} and world-model batches of "
++      f"{config.wm_batch_size}"
++    )
    with TrainingRuntime(args, output, console) as runtime:
      sim_log = runtime.sim_log
      with simulator_output(sim_log, args.verbose_sim):
@@ -175,7 +255,17 @@ index d3fd503..f45ea94 100644
          FoundationConfig.training(
            robot=args.robot,
            manifest=args.manifest,
-@@ -339,13 +365,15 @@ def main():
+           motion_storage=config.motion_storage,
+           motion_load_workers=args.motion_load_workers,
+-          motion_load_progress=True,
++          motion_load_progress=main_process,
+           motion_fk_cache_frames=config.motion_fk_cache_frames,
+           num_envs=config.num_envs,
+           clips=config.clips,
+-          seed=config.seed,
++          seed=distributed.process_seed(config.seed),
+           episode_length_s=config.episode_length_s,
+           reset_softmax_cap=config.reset_softmax_cap,
            relative_orientation=config.relative_orientation,
            motion_anchor_ori_b=config.motion_anchor_ori_b,
          ),
@@ -192,7 +282,26 @@ index d3fd503..f45ea94 100644
        )
        if saved:
          trainer.load_state_dict(saved)
-@@ -369,7 +397,9 @@ def main():
+@@ -353,6 +425,10 @@ def main():
+           console.message("Reset sampler scores and history rebuilt for the new scoring rules.")
+       else:
+         trainer.bootstrap()
++    if not distributed.same_everywhere(trainer.iteration, args.device):
++      parser.error(
++        "The per-process checkpoints are from different iterations; resume from files saved together"
++      )
+     runtime_versions = {
+       name: importlib.metadata.version(name)
+       for name in ("torch", "mujoco", "mujoco-warp", "warp-lang")
+@@ -361,6 +437,7 @@ def main():
+       "config": asdict(config),
+       "total_iterations": args.iterations,
+       "device": args.device,
++      "processes": distributed.world_size(),
+       "manifest": str(args.manifest.resolve()),
+       "manifest_sha256": manifest_hash,
+       "runtime": runtime_versions,
+@@ -369,7 +446,9 @@ def main():
        "execution": {
          "compiled": trainer.kernels.enabled,
          "mlp_precision": config.amp if args.device.startswith("cuda") else "fp32",
@@ -203,7 +312,39 @@ index d3fd503..f45ea94 100644
        },
        "simulation": trainer.simulation_parameters,
        "evaluation_limit": args.evaluation_limit,
-@@ -454,6 +484,8 @@ def main():
+@@ -381,7 +460,8 @@ def main():
+       "best_checkpoint_selection": "successes_then_normalized_return",
+       "resume": str(args.resume) if args.resume else None,
+     }
+-    write_json(output / "config.json", run_config)
++    if main_process:
++      write_json(output / "config.json", run_config)
+     console.start(
+       asdict(config), args.device, len(env.library), output, trainer.iteration
+     )
+@@ -390,10 +470,10 @@ def main():
+       console.message(
+         "World model: SiLU + LayerNorm | running input/output statistics from real collection"
+       )
+-    tracking = runtime.start_tracking(run_config)
++    tracking = runtime.start_tracking(run_config) if main_process else None
+     best_evaluation = None
+     current_evaluation = saved.get("evaluation") if saved else None
+-    if saved:
++    if saved and main_process:
+       best_evaluation, best_world_available = restore_best_inference(
+         output, trainer.iteration, saved.get("best_evaluation")
+       )
+@@ -433,6 +513,8 @@ def main():
+       }
+ 
+     def save_weights(tag):
++      if not main_process:  # the networks are the same in every process
++        return
+       metadata = checkpoint_metadata()
+       save_inference_pair(
+         output,
+@@ -454,6 +536,8 @@ def main():
            args.evaluation_limit,
            max_envs=args.eval_num_envs,
            library=env.library,
@@ -212,11 +353,55 @@ index d3fd503..f45ea94 100644
          )
        report["evaluation_wall_seconds"] = time.perf_counter() - evaluation_started
        report["iteration"] = trainer.iteration
+@@ -482,10 +566,10 @@ def main():
+         runtime.tensorboard.evaluation(report, trainer.iteration)
+ 
+     if not saved:
+-      if not args.skip_initial_evaluation:
++      if not args.skip_initial_evaluation and main_process:
+         validate()
+-      save_checkpoint(output / "last.pt", checkpoint())
+-    elif best_evaluation is None and not args.skip_initial_evaluation:
++      save_checkpoint(distributed.rank_path(output / "last.pt"), checkpoint())
++    elif best_evaluation is None and not args.skip_initial_evaluation and main_process:
+       # A checkpoint copied to a new directory may have no retained best weights.
+       validate()
+     save_weights("last")
+@@ -494,13 +578,18 @@ def main():
+ 
+     def save(historical):
+       snapshot = checkpoint()
+-      save_checkpoint(output / "last.pt", snapshot)
++      save_checkpoint(distributed.rank_path(output / "last.pt"), snapshot)
+       if historical:
+-        save_checkpoint(output / f"iteration_{trainer.iteration:06d}.pt", snapshot)
++        save_checkpoint(
++          distributed.rank_path(output / f"iteration_{trainer.iteration:06d}.pt"), snapshot
++        )
+       save_weights("last")
+ 
+     runtime.train(MetricWindow, checkpoint=save, evaluate=validate)
+ 
+ 
+ if __name__ == "__main__":
+-  main()
++  try:
++    main()
++  finally:
++    distributed.finalize()
 diff --git a/src/tasks/supermimic/models/normalization.py b/src/tasks/supermimic/models/normalization.py
-index 2650d4e..017d8f6 100644
+index 2650d4e..76cd7e4 100644
 --- a/src/tasks/supermimic/models/normalization.py
 +++ b/src/tasks/supermimic/models/normalization.py
-@@ -9,8 +9,14 @@ class RunningNorm(nn.Module):
+@@ -3,14 +3,22 @@
+ import torch
+ from torch import Tensor, nn
+ 
++from .. import distributed
++
+ 
+ class RunningNorm(nn.Module):
+   """Per-feature cumulative moments, with FP64 statistics and FP32 inference.
  
    Update only from real collection data. Forward preserves input gradients and
    never changes statistics, including while the owning model is in train mode.
@@ -231,7 +416,7 @@ index 2650d4e..017d8f6 100644
    def __init__(self, dim: int, eps: float = 1e-2, max_count: int = 200_000_000):
      super().__init__()
      if dim < 1 or eps <= 0 or max_count < 1:
-@@ -20,6 +26,33 @@ class RunningNorm(nn.Module):
+@@ -20,6 +28,33 @@ class RunningNorm(nn.Module):
      self.register_buffer("var", torch.ones(dim, dtype=torch.float64))
      self.register_buffer("std", torch.ones(dim))
      self.register_buffer("count", torch.zeros((), dtype=torch.long))
@@ -265,7 +450,7 @@ index 2650d4e..017d8f6 100644
  
    @torch.no_grad()
    def update(self, samples: Tensor) -> None:
-@@ -27,7 +60,7 @@ class RunningNorm(nn.Module):
+@@ -27,13 +62,17 @@ class RunningNorm(nn.Module):
        return
      if samples.shape[-1] != self.dim:
        raise ValueError(f"RunningNorm expected {self.dim} features")
@@ -274,7 +459,19 @@ index 2650d4e..017d8f6 100644
      if not len(samples):
        return
      if not torch.isfinite(samples).all():
-@@ -44,16 +77,13 @@ class RunningNorm(nn.Module):
+       raise FloatingPointError("Nonfinite RunningNorm samples; statistics unchanged")
+-    variance, mean = torch.var_mean(samples, dim=0, unbiased=False)
+-    count = len(samples)
++    if distributed.world_size() > 1:
++      # Every process counts every process's samples, so the statistics stay identical.
++      count, mean, variance = distributed.moments(samples)
++    else:
++      variance, mean = torch.var_mean(samples, dim=0, unbiased=False)
++      count = len(samples)
+     total = self.count.double() + count
+     delta = mean - self.mean
+     updated_mean = self.mean + delta * (count / total)
+@@ -44,16 +83,13 @@ class RunningNorm(nn.Module):
      ) / total
      self.mean.copy_(updated_mean)
      self.var.copy_(updated_var.clamp_min(0))
@@ -379,10 +576,18 @@ index 67b03a5..6accfc7 100644
  
  
 diff --git a/src/tasks/supermimic/rl/online_training.py b/src/tasks/supermimic/rl/online_training.py
-index 38e3d99..2a4805c 100644
+index 38e3d99..1a716d2 100644
 --- a/src/tasks/supermimic/rl/online_training.py
 +++ b/src/tasks/supermimic/rl/online_training.py
-@@ -28,6 +28,7 @@ def rng_state() -> dict:
+@@ -8,6 +8,7 @@ from dataclasses import asdict
+ import numpy as np
+ import torch
+ 
++from .. import distributed
+ from ..config.rl_cfg import OnlineConfig
+ from ..data.replay_buffer import ReplayBuffer
+ from ..mdp.resets import RESET_NOISE
+@@ -28,6 +29,7 @@ def rng_state() -> dict:
      "numpy": (numpy[0], numpy[1].tolist(), *numpy[2:]),
      "torch": torch.get_rng_state(),
      "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else [],
@@ -390,7 +595,7 @@ index 38e3d99..2a4805c 100644
    }
  
  
-@@ -38,6 +39,8 @@ def restore_rng(state: dict) -> None:
+@@ -38,6 +40,8 @@ def restore_rng(state: dict) -> None:
    torch.set_rng_state(state["torch"].cpu())
    if state["cuda"] and torch.cuda.is_available():
      torch.cuda.set_rng_state_all([value.cpu() for value in state["cuda"]])
@@ -399,7 +604,7 @@ index 38e3d99..2a4805c 100644
  
  
  def simulation_parameters(env) -> dict:
-@@ -58,13 +61,26 @@ def simulation_parameters(env) -> dict:
+@@ -58,13 +62,29 @@ def simulation_parameters(env) -> dict:
    }
  
  
@@ -423,10 +628,13 @@ index 38e3d99..2a4805c 100644
 +
 +
 +def clipped_step(module, optimizer, *, element_clip: float | None = None) -> float:
++  # With several processes, clip and step on the gradient of all their batches together.
++  # Every process then holds the same gradient, so the checks below decide the same way.
++  distributed.average_gradients(module)
    parameters = [p for p in module.parameters() if p.grad is not None]
    try:
      norm = torch.nn.utils.clip_grad_norm_(parameters, 1.0, error_if_nonfinite=True)
-@@ -87,9 +103,13 @@ def checked_step(
+@@ -87,9 +107,13 @@ def checked_step(
          "backward operation; check world-model rollout and critic divergence."
        ) from None
      with torch.no_grad():
@@ -441,7 +649,7 @@ index 38e3d99..2a4805c 100644
          )
        )
        if not torch.isfinite(norm):
-@@ -99,7 +119,7 @@ def checked_step(
+@@ -99,7 +123,7 @@ def checked_step(
          ) from None
        scale = (1.0 / (norm + 1e-6)).clamp(max=1.0)
        for parameter in parameters:
@@ -450,7 +658,7 @@ index 38e3d99..2a4805c 100644
    if element_clip is not None:
      for parameter in module.parameters():
        if parameter.grad is not None:
-@@ -110,11 +130,23 @@ def checked_step(
+@@ -110,11 +134,23 @@ def checked_step(
  
  class OnlineTrainer:
    def __init__(
@@ -475,7 +683,47 @@ index 38e3d99..2a4805c 100644
      if env.num_envs != config.num_envs:
        raise ValueError("Environment count differs from online configuration")
      self.env, self.metadata, self.config = env, metadata, config
-@@ -307,6 +339,52 @@ class OnlineTrainer:
+@@ -176,14 +212,13 @@ class OnlineTrainer:
+     self.critic_optimizer = torch.optim.Adam(
+       self.critic.parameters(), lr=config.learning_rate
+     )
+-    self.replay = ReplayBuffer(
+-      config.num_envs, config.capacity, self.device, config.seed + 10
+-    )
+-    self.noise_rng = torch.Generator(device=self.device).manual_seed(config.seed + 11)
+-    self.imagination_rng = torch.Generator(device=self.device).manual_seed(
+-      config.seed + 12
+-    )
+-    self.critic_rng = torch.Generator(device=self.device).manual_seed(config.seed + 13)
++    # Each process draws its own replay samples and noise; the networks start from process 0's.
++    seed = distributed.process_seed(config.seed)
++    distributed.broadcast_modules(self.world, self.actor, self.critic)
++    self.replay = ReplayBuffer(config.num_envs, config.capacity, self.device, seed + 10)
++    self.noise_rng = torch.Generator(device=self.device).manual_seed(seed + 11)
++    self.imagination_rng = torch.Generator(device=self.device).manual_seed(seed + 12)
++    self.critic_rng = torch.Generator(device=self.device).manual_seed(seed + 13)
+     self.iteration, self.environment_steps = 0, 0
+     self.world_updates, self.actor_updates, self.critic_updates = 0, 0, 0
+     self.initialized = False
+@@ -249,7 +284,7 @@ class OnlineTrainer:
+       for key, value in extras["metrics"].items():
+         if value.dtype != torch.bool:
+           terms[key] = terms.get(key, 0.0) + value.mean() / steps
+-      self.environment_steps += self.config.num_envs
++      self.environment_steps += self.config.num_envs * distributed.world_size()
+     self.last_collection = {
+       "real_reward_per_step": float(rewards / steps),
+       "physical_failures": int(failures),
+@@ -277,6 +312,8 @@ class OnlineTrainer:
+         for name in ("state", "action", "context", "next_state")
+       }
+       self.world.fit_normalization(**transitions)
++      # Fitted once from local replay: every process uses process 0's statistics.
++      distributed.broadcast_modules(self.world)
+     self.initialized = True
+ 
+   def update_world(self) -> dict:
+@@ -307,6 +344,52 @@ class OnlineTrainer:
      self.world_optimizer.zero_grad(set_to_none=True)
      return {"wm_" + key: value / counts[key] for key, value in totals.items()}
  
@@ -528,7 +776,7 @@ index 38e3d99..2a4805c 100644
    def update_policy(self) -> dict:
      self.phase = "actor"
      cfg = self.config
-@@ -319,26 +397,33 @@ class OnlineTrainer:
+@@ -319,26 +402,33 @@ class OnlineTrainer:
      self.actor_optimizer.zero_grad(set_to_none=True)
      self.critic_optimizer.zero_grad(set_to_none=True)
      with frozen_parameters(self.world, self.critic):
@@ -582,16 +830,365 @@ index 38e3d99..2a4805c 100644
      self.actor_updates += 1
      # Targets and critic data come from this one rollout, before any critic fit.
      targets = self.kernels.gae(
-@@ -481,6 +566,9 @@ class OnlineTrainer:
+@@ -481,7 +571,10 @@ class OnlineTrainer:
        record["peak_gpu_memory_gib"] = (
          torch.cuda.max_memory_allocated(self.device) / 2**30
        )
+-    return record
 +    elif self.device.startswith("mps"):
 +      # Unified memory: the Metal driver's total shows when training nears swap.
 +      record["mps_driver_memory_gib"] = torch.mps.driver_allocated_memory() / 2**30
-     return record
++    return distributed.gather_metrics(record, self.device)
  
    def diagnostics(self):
+     return {
+@@ -530,6 +623,7 @@ class OnlineTrainer:
+     return {
+       **self.policy_state_dict(),
+       "kind": "supermimic_online",
++      "processes": distributed.world_size(),
+       "total_iterations": self.total_iterations,
+       "device_type": torch.device(self.device).type,
+       "world": self.world.state_dict(),
+diff --git a/src/tasks/supermimic/rl/training_runner.py b/src/tasks/supermimic/rl/training_runner.py
+index 7f795de..d956d97 100644
+--- a/src/tasks/supermimic/rl/training_runner.py
++++ b/src/tasks/supermimic/rl/training_runner.py
+@@ -1,9 +1,11 @@
+ """Shared logging, lifecycle and scheduling for online training entry points."""
+ 
++import contextlib
+ import importlib.util
+ import json
+ import traceback
+ 
++from .. import distributed
+ from .checkpoints import save_checkpoint
+ from .metric_schema import metric_groups
+ from .online_training import restore_rng, rng_state
+@@ -51,7 +53,8 @@ class TrainingRuntime:
+     self.tensorboard = None
+ 
+   def __enter__(self):
+-    self.sim_log = (self.output / "simulator.log").open("a", buffering=1)
++    path = distributed.rank_path(self.output / "simulator.log")
++    self.sim_log = path.open("a", buffering=1)
+     return self
+ 
+   def start_tracking(self, config, reporter=WandbReporter):
+@@ -85,8 +88,10 @@ class TrainingRuntime:
+       if error is not None:
+         context = getattr(self.trainer, "failure_context", None)
+         if context is not None:
+-          save_checkpoint(self.output / "critic_failure.pt", context)
+-        (self.output / "failure.json").write_text(
++          save_checkpoint(
++            distributed.rank_path(self.output / "critic_failure.pt"), context
++          )
++        distributed.rank_path(self.output / "failure.json").write_text(
+           json.dumps(
+             {
+               "iteration": getattr(self.trainer, "iteration", None),
+@@ -120,10 +125,15 @@ class TrainingRuntime:
+   def train(
+     self, window_factory, *, checkpoint, evaluate=None, phase=None, log_first=False
+   ):
+-    """Run updates; task callbacks retain evaluation and checkpoint semantics."""
++    """Run updates; task callbacks retain evaluation and checkpoint semantics.
++
++    With several processes every process trains and saves its own checkpoint; only process 0
++    logs and evaluates.
++    """
+     args, trainer = self.args, self.trainer
++    main = distributed.is_main()
+     log_path = self.output / "metrics.jsonl"
+-    if args.resume and log_path.exists():
++    if main and args.resume and log_path.exists():
+       rows = [
+         json.loads(line) for line in log_path.read_text().splitlines() if line.strip()
+       ]
+@@ -146,36 +156,37 @@ class TrainingRuntime:
+         self.tensorboard.window(summary)
+       window = window_factory()
+ 
+-    with log_path.open("a") as log:
++    with log_path.open("a") if main else contextlib.nullcontext() as log:
+       while trainer.iteration < args.iterations:
+-        if phase and window.last and window.last["stage"] != phase():
++        if main and phase and window.last and window.last["stage"] != phase():
+           flush()
+         with simulator_output(self.sim_log, args.verbose_sim):
+           record = trainer.train_iteration()
+-        record = record | {
+-          "metric_schema_version": 2
+-          if record.get("statistics_scope") == "completed_episodes"
+-          else 1,
+-          "metric_groups": metric_groups(record),
+-        }
+-        log.write(json.dumps(record, allow_nan=False) + "\n")
+-        log.flush()
+-        window.add(record)
+-        if self.tracking:
+-          self.tracking.training(record)
+-        if self.tensorboard:
+-          self.tensorboard.training(record)
+-        if (
+-          trainer.iteration % args.log_interval == 0
+-          or trainer.iteration == args.iterations
+-          or (log_first and trainer.iteration == 1)
+-        ):
+-          flush()
+-        if evaluate and (
+-          trainer.iteration % args.eval_interval == 0
+-          or trainer.iteration == args.iterations
+-        ):
+-          evaluate()
++        if main:
++          record = record | {
++            "metric_schema_version": 2
++            if record.get("statistics_scope") == "completed_episodes"
++            else 1,
++            "metric_groups": metric_groups(record),
++          }
++          log.write(json.dumps(record, allow_nan=False) + "\n")
++          log.flush()
++          window.add(record)
++          if self.tracking:
++            self.tracking.training(record)
++          if self.tensorboard:
++            self.tensorboard.training(record)
++          if (
++            trainer.iteration % args.log_interval == 0
++            or trainer.iteration == args.iterations
++            or (log_first and trainer.iteration == 1)
++          ):
++            flush()
++          if evaluate and (
++            trainer.iteration % args.eval_interval == 0
++            or trainer.iteration == args.iterations
++          ):
++            evaluate()
+         historical = bool(
+           getattr(args, "full_checkpoint_interval", 0)
+           and trainer.iteration % args.full_checkpoint_interval == 0
+@@ -186,6 +197,7 @@ class TrainingRuntime:
+           or trainer.iteration == args.iterations
+         ):
+           checkpoint(historical)
+-          self.console.message(
+-            f"Checkpoint saved at iteration {trainer.iteration:,}: {self.output / 'last.pt'}"
+-          )
++          if main:
++            self.console.message(
++              f"Checkpoint saved at iteration {trainer.iteration:,}: {self.output / 'last.pt'}"
++            )
+diff --git a/src/tasks/supermimic/distributed.py b/src/tasks/supermimic/distributed.py
+new file mode 100644
+index 0000000..28e304c
+--- /dev/null
++++ b/src/tasks/supermimic/distributed.py
+@@ -0,0 +1,201 @@
++"""Data-parallel training on the GPUs of one machine: one process per GPU, launched by torchrun.
++
++  torchrun --standalone --nproc_per_node 4 scripts/train_supermimic.py --device cuda ...
++
++Each process runs its own simulator, replay buffer and reset sampler with its own seed. The world
++model, actor and critic stay identical in every process:
++
++- they start from process 0's parameters (broadcast_modules);
++- every optimizer step first averages the gradients over the processes (average_gradients).
++  The losses are means over equal per-process batches, so N processes with batch B/N take the
++  update one process takes with batch B;
++- running input statistics count the samples of every process (moments).
++
++Process 0 writes the logs, evaluations and inference weights. Each process saves its own
++resumable state (rank_path), so a run resumes with the same number of processes.
++
++Without torchrun, or with a single process, every function here does nothing and training is
++unchanged. CUDA processes communicate through NCCL; CPU processes through gloo, which is how the
++multi-process code is tested on machines without NVIDIA GPUs.
++"""
++
++import os
++from datetime import timedelta
++from pathlib import Path
++
++import torch
++import torch.distributed as dist
++from torch import Tensor, nn
++
++# Per-process seeds stay apart from the offsets the trainer adds to the base seed (+10 to +13).
++SEED_STRIDE = 1000
++# Combined over processes by summing (counts, sums, rates) or by the largest value (times,
++# memory); every other number is averaged.
++SUMMED_METRICS = {
++  "physical_failures",
++  "episodes_ended",
++  "collected_transitions",
++  "episode_steps_sum",
++  "episode_returns_sum",
++  "normal_timeouts",
++  "normal_motion_ends",
++  "replay_transitions",
++}
++LARGEST_METRICS = {"seconds", "peak_gpu_memory_gib"}
++
++
++def requested() -> bool:
++  """True when torchrun started more than one process."""
++  return int(os.environ.get("WORLD_SIZE", "1")) > 1
++
++
++def initialize(device: str, timeout_minutes: float) -> str:
++  """Join the process group and return this process's device.
++
++  --device cuda gives each process the GPU of its local rank; choose the GPUs with
++  CUDA_VISIBLE_DEVICES. The timeout bounds how long the other processes wait while process 0
++  evaluates or writes checkpoints.
++  """
++  local_rank = int(os.environ["LOCAL_RANK"])
++  if device.startswith("cuda"):
++    if device not in ("cuda", "cuda:0"):
++      raise ValueError(
++        "With several processes use --device cuda; pick the GPUs with CUDA_VISIBLE_DEVICES"
++      )
++    if local_rank >= torch.cuda.device_count():
++      raise ValueError(
++        f"Process {local_rank} has no GPU: {torch.cuda.device_count()} visible"
++      )
++    device, backend = f"cuda:{local_rank}", "nccl"
++    torch.cuda.set_device(device)
++    try:
++      import warp
++
++      # mjlab scopes its MuJoCo Warp calls to the environment's device; this also moves
++      # Warp's default device off GPU 0 for anything created outside those scopes.
++      warp.set_device(device)
++    except ImportError:
++      pass
++  elif device == "cpu":
++    backend = "gloo"
++  else:
++    raise ValueError("Several processes need --device cuda (NCCL) or cpu (gloo)")
++  dist.init_process_group(backend, timeout=timedelta(minutes=timeout_minutes))
++  return device
++
++
++def finalize() -> None:
++  if dist.is_available() and dist.is_initialized():
++    dist.destroy_process_group()
++
++
++def world_size() -> int:
++  return dist.get_world_size() if dist.is_available() and dist.is_initialized() else 1
++
++
++def rank() -> int:
++  return dist.get_rank() if dist.is_available() and dist.is_initialized() else 0
++
++
++def is_main() -> bool:
++  return rank() == 0
++
++
++def barrier() -> None:
++  if world_size() > 1:
++    dist.barrier()
++
++
++def process_seed(seed: int) -> int:
++  return seed + SEED_STRIDE * rank()
++
++
++def rank_path(path: Path, process: int | None = None) -> Path:
++  """This process's copy of a per-process file: the path itself for process 0, name.rankN.ext otherwise."""
++  process = rank() if process is None else process
++  return path if process == 0 else path.with_name(f"{path.stem}.rank{process}{path.suffix}")
++
++
++@torch.no_grad()
++def broadcast_modules(*modules: nn.Module) -> None:
++  """Copy process 0's parameters and buffers (including running statistics) to every process."""
++  if world_size() == 1:
++    return
++  for module in modules:
++    for tensor in (*module.parameters(), *module.buffers()):
++      dist.broadcast(tensor.data, src=0)
++
++
++@torch.no_grad()
++def average_gradients(module: nn.Module) -> None:
++  """Replace every gradient by its mean over the processes, in one flat all-reduce.
++
++  Every process runs the same code path, so the same parameters hold gradients everywhere.
++  """
++  if world_size() == 1:
++    return
++  gradients = [p.grad for p in module.parameters() if p.grad is not None]
++  if not gradients:
++    return
++  flat = torch.cat([gradient.reshape(-1) for gradient in gradients])
++  dist.all_reduce(flat)  # gloo has no AVG reduction
++  flat /= world_size()
++  offset = 0
++  for gradient in gradients:
++    count = gradient.numel()
++    gradient.copy_(flat[offset : offset + count].view_as(gradient))
++    offset += count
++
++
++@torch.no_grad()
++def moments(samples: Tensor) -> tuple[int, Tensor, Tensor]:
++  """Row count, mean and population variance of every process's samples taken together.
++
++  Two passes, as torch.var_mean computes them on the concatenated rows.
++  """
++  totals = torch.cat((samples.new_tensor([len(samples)]), samples.sum(0)))
++  dist.all_reduce(totals)
++  count, mean = totals[0], totals[1:] / totals[0]
++  squares = (samples - mean).square().sum(0)
++  dist.all_reduce(squares)
++  return int(count.item()), mean, squares / count
++
++
++def same_everywhere(value: int, device: str) -> bool:
++  """True when every process holds the same integer."""
++  if world_size() == 1:
++    return True
++  local = torch.tensor([value, -value], dtype=torch.long, device=device)
++  dist.all_reduce(local, op=dist.ReduceOp.MAX)
++  return int(local[0]) == value and int(local[1]) == -value
++
++
++def gather_metrics(record: dict, device: str) -> dict:
++  """Combine one iteration's numeric metrics over the processes.
++
++  Counts and rates are summed, iteration and stage times and memory peaks take the largest
++  value, other numbers are averaged. Values equal in every process keep their type.
++  """
++  if world_size() == 1:
++    return record
++  keys = [
++    key
++    for key, value in record.items()
++    if isinstance(value, (int, float)) and not isinstance(value, bool)
++  ]
++  local = torch.tensor([float(record[key]) for key in keys], dtype=torch.float64, device=device)
++  gathered = [torch.empty_like(local) for _ in range(world_size())]
++  dist.all_gather(gathered, local)
++  table = torch.stack(gathered).cpu()
++  combined = dict(record)
++  for key, column in zip(keys, table.T, strict=True):
++    if key in SUMMED_METRICS or key.endswith("_per_second"):
++      value = float(column.sum())
++    elif key in LARGEST_METRICS or key.endswith("_seconds"):
++      value = float(column.max())
++    elif bool((column == column[0]).all()):
++      continue
++    else:
++      value = float(column.mean())
++    combined[key] = int(value) if isinstance(record[key], int) else value
++  return combined
 diff --git a/src/tasks/supermimic/env_backend.py b/src/tasks/supermimic/env_backend.py
 new file mode 100644
 index 0000000..67551c9

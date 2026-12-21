@@ -49,7 +49,7 @@ Everything to the right of the bundle is written once. Adding a method means wri
 | part | today | missing |
 |---|---|---|
 | Training on a Mac | supermimic_mjlab on CPU MuJoCo and MPS; 39/40 clips in 33.9 h on an M2 16 GB (measured) | a faster trainer; others reach similar scores in well under an hour on bigger Macs |
-| Training on NVIDIA | upstream's command | never run with our patches |
+| Training on NVIDIA | upstream's command; several GPUs of one machine with our patch | the patch has run only on the CPU, the multi-GPU part as two processes |
 | Policies on the robot | released supermimic_mjlab, Mac-trained, Kyrie | each needs its own loader and config; Kyrie's uses a separate program |
 | Robot control from a Mac | working: safety checks, watchdogs, remote control | per-step recording, a stable network link |
 | Checks before the robot | headless simulation, simulated robot over DDS | a test that a policy's inputs are built as in training |
@@ -239,7 +239,7 @@ export: {format: blinkmimic_onnx, command: "python tools/export_onnx.py ..."}
 
 | hardware | recipe | state |
 |---|---|---|
-| NVIDIA | supermimic_mjlab | upstream's command, to be tested with our patches |
+| NVIDIA | supermimic_mjlab | upstream's command, or several GPUs of one machine with our patch; to be run on NVIDIA hardware |
 | NVIDIA | BlinkMimic | to add |
 | Mac | supermimic_mjlab on CPU MuJoCo and MPS | works on 16 GB, 33.9 h |
 | Mac | MacMimic-Lite or MacMimic (MLX) | to add: an ONNX exporter, and a memory test on 16 GB |

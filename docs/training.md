@@ -1,8 +1,8 @@
 # Training
 
 The training commands are in the [README](../README.md#2-train). This page covers resuming,
-evaluating, the limits of a 16 GB Mac, what was changed in supermimic_mjlab, and how this training
-differs from the official SuperMimic.
+evaluating, the limits of a 16 GB Mac, training on several GPUs, what was changed in
+supermimic_mjlab, and how this training differs from the official SuperMimic.
 
 ## Resume and evaluate
 
@@ -70,6 +70,52 @@ the simulator:
   per iteration instead of 8.4 s, about 22 h for 15,000 iterations. It was only timed, not trained
   to the end.
 
+## Several GPUs in one machine
+
+The patched `train_supermimic.py` runs as several processes under torchrun, one per GPU. The
+README has [the command](../README.md#on-an-nvidia-gpu).
+
+**What is shared and what is not.** Each process runs its own simulator, replay buffer and reset
+sampler, with its own seed. The world model, actor and critic are the same in every process:
+
+- they start from process 0's weights;
+- each optimizer step averages the gradients over the processes, then clips them;
+- the running input statistics count the samples of every process.
+
+Process 0 writes the logs, runs the evaluations and saves the inference weights. The metrics
+cover all processes: collected transitions and failures are added up, losses are averaged.
+
+**Settings are per process.** `--num-envs`, `--wm-batch-size` and `--policy-batch-size` apply to
+each GPU. Divide them by the number of GPUs, and N processes take the same update as one process
+with the whole batch, so the learning rate stays. `--capacity` is in steps per environment, so
+the replay memory per GPU shrinks with `--num-envs`. Each reset sampler learns only from its own
+process's episodes.
+
+**Memory on 16 GB cards.** With 1024 environments per GPU, the replay buffer takes 2.4 GiB. On the
+Mac, the full-width networks with `--policy-microbatch-size 256` took 7.6 GiB in total, replay
+included. The MuJoCo Warp simulation needs more on top of that. None of this has been measured on
+an NVIDIA card.
+
+**Files and resuming.** Every process saves its own resumable state: `last.pt` for process 0,
+`last.rank1.pt` and so on for the others, and the same for `iteration_*.pt`. To resume, run the
+same torchrun command with `--resume <run>/last.pt`; it needs the same number of processes. The
+simulator logs and any failure reports are kept per process as well (`simulator.rank1.log`).
+
+**Waiting for evaluations.** While process 0 evaluates or saves, the other processes wait.
+`--distributed-timeout-minutes` (default 120) must be longer than the longest evaluation, or the
+run stops.
+
+**Status.** `tests/test_multi_process_training.py` checks this with two CPU processes (gloo):
+
+- two processes that each take half the batch make the same update as one process with the
+  whole batch, gradient clipping included;
+- after a short training run and a resume, both processes hold identical networks, optimizer
+  states and statistics, and different replay data.
+
+NVIDIA GPUs use NCCL instead, and that path has not been run yet. On the first run, check with
+`nvidia-smi` that each process sits on its own GPU. On a Mac, `torchrun --standalone` can hang while
+it resolves the computer's `.local` name; pass `--master-addr 127.0.0.1` instead.
+
 ## Changes to supermimic_mjlab
 
 They live on the local branch `mac` and are saved as `patches/supermimic_mjlab-mac.patch`.
@@ -83,6 +129,7 @@ They live on the local branch `mac` and are saved as `patches/supermimic_mjlab-m
 | `rl/imagination.py` | on MPS, the critic loss divides by the largest error before squaring | upstream sums the squares in float64 to avoid FP32 overflow |
 | `rl/online_training.py` | MPS generator in the saved RNG state; the rare float64 gradient-norm path uses host copies; `mps_driver_memory_gib` in the metrics | exact resume; float64; memory watch |
 | `rl/evaluation.py` | float64 evaluation sums stay on the CPU in MPS runs | float64 |
+| `src/tasks/supermimic/distributed.py` (new), `scripts/train_supermimic.py`, `rl/online_training.py`, `rl/training_runner.py`, `models/normalization.py` | training on several GPUs with torchrun: per-process seeds and checkpoints, averaged gradients, merged running statistics, process 0 logs and evaluates | upstream trains on one GPU only ([above](#several-gpus-in-one-machine)) |
 
 The patched code has not been run on CUDA.
 
