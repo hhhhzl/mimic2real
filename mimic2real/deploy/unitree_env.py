@@ -87,6 +87,11 @@ class UnitreeSdkEnv(Environment):
         self._crc = CRC()
         self._crc_errors = 0
         self._last_crc_log_time = 0.0
+        # Read-only by mimic2real.deploy.tick_recorder; they never change control.
+        self._update_low_state = None  # LowState message the latest update() read
+        self._update_count = 0  # update() calls that completed
+        self._step_count = 0  # step() calls
+        self._last_pd_target = None  # target of the latest step(), before the joint-limit clamp
         super().__init__(cfg_env=cfg_env, device=device)
 
         self.RemoteControllerHandler = None
@@ -276,6 +281,7 @@ class UnitreeSdkEnv(Environment):
             raise RuntimeError("UnitreeSdkEnv low state became stale; damping commands were sent")
 
         low_state = self.low_state
+        self._update_low_state = low_state
         self._dof_pos = self._motor_to_logical([m.q for m in low_state.motor_state[: self._motor_dof_count]], np.float32)
         self._dof_vel = self._motor_to_logical(
             [m.dq for m in low_state.motor_state[: self._motor_dof_count]], np.float32
@@ -359,11 +365,14 @@ class UnitreeSdkEnv(Environment):
         # controller
         if self.RemoteControllerHandler:
             self.RemoteControllerHandler(bytes(low_state.wireless_remote))
+        self._update_count += 1
 
     # -- commands ---------------------------------------------------------------
     def step(self, pd_target, hand_pose=None):
         assert len(pd_target) == self.num_dofs, "pd_target len should be num_dofs of env"
         positions = np.asarray(pd_target, dtype=np.float64)
+        self._last_pd_target = positions
+        self._step_count += 1
         if not np.isfinite(positions).all():
             self.command_damping(self.cfg_env.unitree.shutdown_damping)
             raise FloatingPointError("UnitreeSdkEnv received a non-finite PD target; damping commands were sent")

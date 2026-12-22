@@ -7,11 +7,14 @@ and differs from the original in these points:
   * the main loop sleeps in short slices, because macOS wakes a 20 ms sleep 5-25 ms late;
   * garbage collection is frozen once the pipeline is built, because a full collection
     paused the control loop and the command writer for 20-70 ms;
-  * the recorder and GR00T options are left out.
+  * every tick of the main loop is recorded by mimic2real.deploy.tick_recorder into
+    outputs/robot_logs/<UTC time>_<config>/ (--record-dir to choose, --no-record to turn off);
+  * RoboJuDo's own recorder and the GR00T options are left out.
 
 Usage:
   .venv-deploy/bin/python tools/run_robot.py -c g1_supermimic_motion_real --net-if en7
       [--motion dance2_subject5 | --motion data/motions/synthetic_sway.npz]
+      [--record-dir outputs/robot_logs/<name> | --no-record]
 """
 
 # Fix OMP performance issue on ARM platforms (Jetson); has to precede the numpy import.
@@ -24,6 +27,7 @@ if platform.machine().startswith("aarch64"):
 import argparse
 import gc
 import logging
+import sys
 import time
 from pathlib import Path
 
@@ -31,6 +35,7 @@ import robojudo.pipeline
 from robojudo.config.config_manager import ConfigManager
 
 import mimic2real.deploy.g1_supermimic_cfg  # noqa: F401  (registers the configs)
+from mimic2real.deploy.tick_recorder import TickRecorder, check_record_dir, default_record_dir
 
 logger = logging.getLogger("robojudo")
 
@@ -48,6 +53,10 @@ def parse_args():
     parser.add_argument("--net-if", help="robot-facing network interface instead of the config's")
     parser.add_argument("--motion", help="reference clip instead of the config's: a .npz path, or a clip name "
                         "looked up in the folder of the config's own clip")
+    record = parser.add_mutually_exclusive_group()
+    record.add_argument("--record-dir", type=Path, help="new or empty folder for the per-tick record "
+                        "(default: outputs/robot_logs/<UTC time>_<config>/)")
+    record.add_argument("--no-record", action="store_true", help="do not record the ticks")
     return parser.parse_args()
 
 
@@ -71,14 +80,46 @@ def load_config(args):
     return cfg
 
 
+def record_dir_from_args(args):
+    if args.no_record:
+        return None
+    if args.record_dir is None:
+        return default_record_dir(args.config)
+    try:
+        return check_record_dir(args.record_dir)
+    except FileExistsError as exc:
+        raise SystemExit(f"--record-dir: {exc}") from None
+
+
+def close_pipeline(pipeline):
+    close_recording = getattr(pipeline, "close_recording", None)
+    if close_recording is not None:
+        close_recording()
+    ctrl_manager = getattr(pipeline, "ctrl_manager", None)
+    if ctrl_manager is not None:
+        ctrl_manager.close()
+
+
 def main():
     args = parse_args()
     logger.info(f"Using config: {args.config}")
     cfg = load_config(args)
+    record_dir = record_dir_from_args(args)
 
     pipeline_class = getattr(robojudo.pipeline, cfg.pipeline_type)
     logger.info(f"Using pipeline: {cfg.pipeline_type} -> {pipeline_class}")
     pipeline = pipeline_class(cfg=cfg)
+    recorder = None
+    if record_dir is not None:
+        try:
+            recorder = TickRecorder(pipeline, record_dir, config_name=args.config, cfg=cfg, argv=sys.argv)
+        except BaseException:
+            logger.critical("Could not start the tick record; use --no-record to run without it")
+            close_pipeline(pipeline)
+            raise
+        logger.info(f"Recording every tick to {recorder.folder}")
+        if recorder.absent_fields:
+            logger.warning("Tick record fields without a source (NaN / -1): " + ", ".join(recorder.absent_fields))
     # Models, motion caches and SDK objects built above are long-lived. Freezing them
     # keeps later full garbage collections short: an unfrozen one took 20-70 ms and
     # stalled the control loop and the command writer thread together.
@@ -91,31 +132,48 @@ def main():
         pipeline._set_default_pose_mode(True)
         logger.warning("Sim mode — holding default pose, press R to start motion")
 
+    exit_reason = "the pipeline asked to exit"
     try:
         while not getattr(pipeline, "should_exit", False):
-            time_start = time.time()
+            start_wall_ns = time.time_ns()
+            if recorder is not None:
+                recorder.begin_tick(start_wall_ns, time.monotonic_ns())
             pipeline.step()
-            time_diff = time.time() - time_start
+            if recorder is not None:
+                recorder.end_tick(time.time_ns(), time.monotonic_ns())
+            # Busy time includes the recorder's copy, so the sleep below absorbs it.
+            busy = time.time() - start_wall_ns * 1e-9
 
             # keep the pipeline running at the desired frequency
             if not cfg.run_fullspeed:
-                time_diff = pipeline.dt - time_diff
+                time_diff = pipeline.dt - busy
+                if recorder is not None:
+                    recorder.finish_tick(busy, max(time_diff, 0.0), frame_drop=time_diff <= 0)
                 if time_diff > 0:
                     sleep_precisely(time_diff)
                 elif not cfg.env.is_sim:
                     logger.error(f"Warning: frame drop -> {time_diff}")
                     if time_diff < -0.2:
+                        exit_reason = "excessive frame drop"
                         logger.critical("Exiting due to excessive frame drop")
                         pipeline.env.shutdown()
                         time.sleep(10)
                         break
+            elif recorder is not None:
+                recorder.finish_tick(busy, 0.0, frame_drop=False)
+    except KeyboardInterrupt:
+        exit_reason = "KeyboardInterrupt"
+        raise
+    except BaseException as exc:
+        exit_reason = f"exception: {type(exc).__name__}: {exc}"
+        raise
     finally:
-        close_recording = getattr(pipeline, "close_recording", None)
-        if close_recording is not None:
-            close_recording()
-        ctrl_manager = getattr(pipeline, "ctrl_manager", None)
-        if ctrl_manager is not None:
-            ctrl_manager.close()
+        try:
+            close_pipeline(pipeline)
+        finally:
+            if recorder is not None:
+                folder = recorder.close(exit_reason)
+                logger.info(f"Tick record: {recorder.n_ticks} ticks in {folder} ({exit_reason})")
 
 
 if __name__ == "__main__":

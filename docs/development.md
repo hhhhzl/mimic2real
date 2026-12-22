@@ -96,7 +96,7 @@ Tools marked "deploy" run with `.venv-deploy/bin/python`, the others with `.venv
 | command | what it does |
 |---|---|
 | `tools/robojudo_headless_sim.py -c <config> [--checkpoint <pt>] [--motion <clip>] [--steps N]` | run a RoboJuDo-Plus simulation config without a window; prints a JSON report (checkpoint iteration, reference width, actor widths, fall step, tracking error, pelvis and foot travel against the reference, PD targets beyond the joint limits sampled as the robot log samples them, step time) and exits 1 on a fall, with the training failure test. `--clamp-targets` clamps PD targets to the joint limits as `UnitreeSdkEnv` does on the robot; training and RoboJuDo's MuJoCo sim do not |
-| `tools/run_robot.py -c <config> --net-if <if> [--motion <clip>]` | run a RoboJuDo-Plus pipeline on the robot or the simulated robot |
+| `tools/run_robot.py -c <config> --net-if <if> [--motion <clip>] [--record-dir <dir> \| --no-record]` | run a RoboJuDo-Plus pipeline on the robot or the simulated robot; records every tick to `outputs/robot_logs/` unless `--no-record` ([deployment.md](deployment.md#per-tick-record)) |
 | `tools/watch_robot_state.py --interface <if>` | read-only first check on the robot: subscribes to LowState, never sends LowCmd; prints rate, gaps, CRC rejects, mode_machine, IMU, motor temperatures and errors, joints at their limits, remote buttons and the motion-switcher mode |
 | `tools/unitree_dds_sim.py` | headless G1 that speaks the robot's low-level DDS interface on `lo0` (see [deployment.md](deployment.md#the-simulated-robot)) |
 | `tools/check_unitree_env_safety.py` | drive `UnitreeSdkEnv` against the simulated robot and check every command mode and watchdog (16 checks) |

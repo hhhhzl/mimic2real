@@ -16,7 +16,7 @@ confirms the previous step, in the order a deployment uses.
 It reports whether the robot stayed up, what the robot received, and log warnings.
 
 Usage: .venv-deploy/bin/python tools/check_deploy_on_dds_sim.py --stack robojudo [--run 60]
-Logs go to outputs/sim_runs/<stack>-<time>/.
+Logs go to outputs/sim_runs/<stack>-<time>/, and for robojudo the per-tick record to its ticks/.
 """
 
 import argparse
@@ -45,12 +45,13 @@ class Stack:
     ignore: tuple[str, ...] = field(default_factory=tuple)
 
 
-def make_stack(args) -> Stack:
+def make_stack(args, out: Path) -> Stack:
     python = sys.executable
     if args.stack == "robojudo":
         return Stack(
             cwd=WORKSPACE,
-            command=[python, "-u", "tools/run_robot.py", "-c", args.config, "--net-if", args.interface]
+            command=[python, "-u", "tools/run_robot.py", "-c", args.config, "--net-if", args.interface,
+                     "--record-dir", str(out / "ticks")]
             + (["--motion", str(Path(args.motion).resolve()) if args.motion.endswith(".npz") else args.motion]
                if args.motion else []),
             steps=[
@@ -110,10 +111,9 @@ def main():
     parser.add_argument("--run", type=float, default=60.0, help="seconds of policy control after the band release")
     parser.add_argument("--interface", default="lo0")
     args = parser.parse_args()
-    stack = make_stack(args)
-
     out = WORKSPACE / "outputs/sim_runs" / f"{args.stack}-{time.strftime('%Y%m%d-%H%M%S')}"
     out.mkdir(parents=True, exist_ok=True)
+    stack = make_stack(args, out)
     sim = subprocess.Popen(
         [sys.executable, "-u", str(WORKSPACE / "tools/unitree_dds_sim.py"), "--interface", args.interface,
          "--duration", str(args.run + 400), "--stdin-events", "--report", str(out / "sim_report.json")],

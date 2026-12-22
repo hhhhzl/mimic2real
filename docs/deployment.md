@@ -41,7 +41,69 @@ caffeinate -i -s .venv-deploy/bin/python -u tools/run_robot.py -c g1_supermimic_
   --net-if en7 --motion walk1_subject1 2>&1 | tee -i outputs/robot_runs/$(date +%H%M%S)-mac-walk.log
 ```
 
-The log holds events and warnings only. Joint states are not recorded yet.
+The log holds events and warnings. Joint states, commands and timing go to the
+[per-tick record](#per-tick-record).
+
+## Per-tick record
+
+`run_robot.py` records every tick of its main loop, on the robot and on the simulated robot alike,
+into `outputs/robot_logs/<UTC time>_<config>/` (for example
+`outputs/robot_logs/20261222T153012Z_g1_supermimic_motion_real/`; `outputs/` is not tracked).
+`--record-dir <dir>` picks the folder instead, which must be new or empty; `--no-record` turns
+recording off. `tools/check_deploy_on_dds_sim.py` puts the record in `ticks/` of its run folder.
+
+```
+manifest.json     config name and full config, command line, mimic2real commit, dirty flag and
+                  submodule commits, host, start and end clocks, exit reason, checkpoint and motion
+                  file with SHA-256 (motion fps and frame count), joint names, joint-to-motor map,
+                  joint limits, gains at start, one entry per field (dtype, shape, unit, source),
+                  absent fields with the reason, code tables, chunk list
+ticks_00000.npz   ticks 0-2999 (60 s at 50 Hz): one array per field, one row per tick
+ticks_00001.npz   ticks 3000-5999, and so on; the last chunk is partial
+```
+
+The loop copies each tick into preallocated arrays; it never writes to disk. A background thread
+saves each full chunk. The partial chunk and the final manifest are written at exit: L1+R1+A,
+Ctrl+C, an exception, and the excessive-frame-drop exit. A `kill` loses the partial chunk (up to
+60 s), and the manifest then still says `"status": "recording"`. Copying one tick takes about
+35 µs on the GPU server (field `capture_ns` measures it on every tick); the loop's sleep absorbs it.
+A tick is 1.4 kB, a chunk 4.3 MB (saved uncompressed in about 20 ms), an hour about 260 MB.
+
+| fields | unit | source |
+|---|---|---|
+| `t_start_wall_ns`, `t_start_mono_ns` | ns | `time.time_ns()` (Unix epoch, to match motion capture) and `time.monotonic_ns()` at loop start |
+| `t_step_end_wall_ns`, `t_step_end_mono_ns`, `step_ns` | ns | the same clocks after `pipeline.step()`, and its duration |
+| `loop_busy_ns`, `sleep_request_ns`, `frame_drop` | ns, flag | what the loop compares with `pipeline.dt`, the sleep it asks for, its frame drop |
+| `capture_ns`, `tick` | ns, count | the recorder's own cost; tick index |
+| `state_age_ns`, `state_updated`, `low_state_tick`, `crc_errors` | ns, flag, ms, count | age of the latest LowState at loop start, whether `update()` completed, the robot tick of the message it read, CRC rejects so far |
+| `dof_pos`, `dof_vel`, `tau_est` | rad, rad/s, N·m | joint state `update()` read, logical joint order |
+| `imu_quat_wxyz`, `imu_gyro`, `imu_acc`, `imu_rpy` | 1, rad/s, m/s², rad | raw IMU values of the same LowState message |
+| `base_quat_xyzw`, `base_ang_vel`, `base_rpy`, `torso_quat_xyzw`, `torso_ang_vel`, `torso_pos` | 1, rad/s, rad, m | what the env derived from them (torso by forward kinematics) |
+| `base_pos`, `base_lin_vel`, `odom_source` | m, m/s, code | base position and velocity the env used, and their source (`DUMMY` is a constant, not a measurement) |
+| `cmd_mode`, `cmd_enabled`, `cmd_q`, `cmd_dq`, `cmd_kp`, `cmd_kd`, `cmd_tau`, `cmd_time_mono_ns` | code, flag, rad, rad/s, N·m/rad, N·m·s/rad, N·m, ns | the motor command as written to LowCmd (after the joint-limit clamp), logical order, and when the latest position command was set |
+| `pd_target` | rad | target passed to `env.step()`, before the clamp; NaN when `step()` was not called |
+| `pipeline_mode`, `policy_ran`, `action_raw`, `ref_frame` | code, flag, 1, frame | pipeline mode, whether the policy ran, its raw action (policy joint order, `manifest["policy"]["joint_names"]`), the reference frame it tracked (reference time = `ref_frame / manifest["motion"]["fps"]`) |
+
+Code tables (`cmd_mode`, `pipeline_mode`, `odom_source`) are in `manifest["codes"]`. A field whose
+source this environment lacks is NaN (float) or -1 (integer) on every tick and is listed in
+`manifest["absent_fields"]` with the reason; with RoboJuDo's MuJoCo environment, for example, the
+LowState and LowCmd fields are absent. To read the frame and the raw action, the recorder wraps the
+policy instance's `get_observation` and `get_action` with pass-through functions while it records.
+Ticks run inside RoboJuDo's own loops (`RlPipeline.prepare()` and blend-in of non-four-mode
+pipelines) are not recorded; the four-mode configs here run every tick through the main loop.
+
+```python
+import numpy as np
+from mimic2real.deploy.tick_recorder import load_record
+
+record = load_record("outputs/robot_logs/20261222T153012Z_g1_supermimic_motion_real")
+record.manifest["joint_names"]                       # column order of dof_pos, cmd_q, ...
+period_ms = np.diff(record["t_start_mono_ns"]) / 1e6
+limits = np.array(record.manifest["env"]["position_limits"])
+clamped = (record["pd_target"] < limits[:, 0]) | (record["pd_target"] > limits[:, 1])
+policy = record["policy_ran"] == 1
+frames = record["ref_frame"][policy]                 # replay these reference frames in simulation
+```
 
 ## Other motions
 
@@ -67,7 +129,8 @@ and configs.
 | `patches/unitree_sdk2_python-macos.patch` | `RecurrentThread` falls back to a deadline loop with sliced sleeps | the timerfd module is Linux-only, so the import fails |
 | same | CRC computed with zlib (same result) | the per-bit Python loop takes 1.1 ms per message, zlib takes 3.4 µs |
 | `mimic2real/deploy/unitree_env.py` | RoboJuDo-Plus's `UnitreeEnv` rewritten to follow `UnitreeCppEnv`: PD targets clamped to the joint limits, writer thread at the control rate, passive / damping / position command modes, command watchdog, stale-state and non-finite checks, LowState CRC check, `mode_machine` from LowState, motion-switcher release | the upstream Python env lacks the four-mode pipeline API and every safety check; its clamp is commented out |
-| `tools/run_robot.py` | RoboJuDo-Plus's `scripts/run_pipeline.py` with sliced sleep in the main loop; `gc.freeze()` after building the pipeline; `--net-if`; `--motion` | `time.sleep` wakes up to 25 ms late; full garbage collections paused the command writer for 20 to 70 ms |
+| `tools/run_robot.py` | RoboJuDo-Plus's `scripts/run_pipeline.py` with sliced sleep in the main loop; `gc.freeze()` after building the pipeline; `--net-if`; `--motion`; per-tick record, `--record-dir`, `--no-record` | `time.sleep` wakes up to 25 ms late; full garbage collections paused the command writer for 20 to 70 ms |
+| `mimic2real/deploy/tick_recorder.py` | the [per-tick record](#per-tick-record); `UnitreeSdkEnv` keeps the LowState message `update()` read, update and step counters and the unclamped target of `step()` for it | the log held events only, so tracking could not be compared with simulation tick by tick |
 | `mimic2real/deploy/g1_supermimic_cfg.py` | `g1_supermimic_motion_real`: released checkpoint, four-mode remote mapping, 100 ms command and state timeouts | real-robot config for the Python env |
 | same | `g1_supermimic_motion_mac`, `g1_supermimic_motion_real_mac`: the same configs with the checkpoint trained on the Mac | |
 
