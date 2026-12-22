@@ -1,0 +1,603 @@
+"""Run motion-tracking policies under robot-like disturbances in RoboJuDo-Plus's MuJoCo simulation.
+
+Each episode plays one reference clip with one policy config under one named condition and
+one seed, headless, and reports whether the robot stayed up, how well it tracked and how far
+the pelvis drifted from the reference. The physics, observation code, inference and PD
+control are RoboJuDo's own, plus these disturbances (combined with "+"):
+
+  nominal      none; PD targets are clamped to the joint limits, as UnitreeSdkEnv does
+  sensors      IMU tilt bias 1 deg and noise 0.5 deg, gyro bias 0.02 and noise 0.05 rad/s,
+               joint encoder bias +-0.01 rad and noise 0.005 rad, joint velocity noise 0.2 rad/s
+  latency      15 ms from reading the state to the new targets acting (the action is delayed)
+  gains        every joint's kp and kd scaled by U(0.85, 1.15)
+  mass         torso +2 kg, pelvis centre of mass shifted 3 cm forward
+  friction     floor and feet friction 0.25 (training: 0.3-1.2)
+  push         pelvis velocity kicks every 2-4 s: +-0.5 m/s horizontal, +-0.5 rad/s roll, pitch, yaw
+  mocap        the pelvis pose from a simulated Motive (100 Hz, 1 mm noise, 7 ms latency, the
+               rigid body 1 cm and 1 deg off its calibration, two 0.1-0.5 s occlusions per
+               30 s) through mimic2real's own estimator (IMU + motion capture), as on the robot
+  mocap_harsh  the same with 3 mm noise, 30 ms latency, 3 cm and 3 deg off, and a 1 s occlusion
+
+and two presets: realistic = sensors+latency+gains+mocap, harsh = sensors+latency+gains+mass+
+friction+push+mocap_harsh. Without mocap the pelvis pose (used only by policies whose goal
+needs it) is the simulator's. Policies that do not read the pelvis position ignore mocap.
+
+A run counts as fallen with the training failure test (pelvis height more than 0.25 m from
+the reference, or projected-gravity z more than 0.8 from it). Drift is the horizontal
+distance between the pelvis and the reference pelvis, both from their first tick, the
+reference turned to the robot's starting heading.
+
+  .venv-deploy/bin/python tools/sim_check.py run -c g1_official_supermimic_motion \\
+      --policy-dir policies/official_supermimic --motion clip.npz --condition realistic --seed 1
+  .venv-deploy/bin/python tools/sim_check.py sweep --out outputs/sim_check/<name> \\
+      --policy official:g1_official_supermimic_motion:policies/official_supermimic \\
+      --policy released:g1_supermimic_motion --motion clip.npz ... \\
+      --condition nominal --condition realistic --seeds 3 --jobs 12
+
+``run`` writes one JSON report to stdout. ``sweep`` writes ``episodes.jsonl`` (one report per
+episode, resumable) and ``summary.json`` / ``summary.md`` (per policy and condition, and per
+policy, motion and condition).
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import sys
+import time
+from collections import deque
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+
+WORKSPACE = Path(__file__).resolve().parents[1]
+if str(WORKSPACE) not in sys.path:
+    sys.path.insert(0, str(WORKSPACE))
+
+PRESETS = {
+    "realistic": ("sensors", "latency", "gains", "mocap"),
+    "harsh": ("sensors", "latency", "gains", "mass", "friction", "push", "mocap_harsh"),
+}
+PARTS = ("nominal", "sensors", "latency", "gains", "mass", "friction", "push", "mocap", "mocap_harsh")
+MOCAP = {
+    "mocap": dict(noise=0.001, latency=0.0067, offset_error=0.01, rotation_error_deg=1.0, occlusions=((2, 0.1, 0.5),)),
+    "mocap_harsh": dict(
+        noise=0.003, latency=0.030, offset_error=0.03, rotation_error_deg=3.0, occlusions=((2, 0.1, 0.5), (1, 1.0, 1.0))
+    ),
+}
+RIGID_BODY_OFFSET = np.array([0.0, 0.0, 0.10])  # the simulated rigid body's origin in the pelvis frame (m)
+MOCAP_RATE = 100.0
+BODY_ID = 1
+
+
+def parts_of(condition):
+    parts = []
+    for name in condition.split("+"):
+        parts.extend(PRESETS.get(name, (name,)))
+    unknown = [p for p in parts if p not in PARTS]
+    if unknown:
+        raise ValueError(f"unknown condition parts {unknown}; known: {PARTS} and presets {tuple(PRESETS)}")
+    return {p for p in parts if p != "nominal"}
+
+
+class _HeadlessViewer:
+    def __init__(self, *args, **kwargs):
+        self.cam = SimpleNamespace(distance=0.0, elevation=0.0, azimuth=0.0, lookat=np.zeros(3))
+        self.is_alive = False
+
+    def render(self):
+        pass
+
+    def close(self):
+        pass
+
+
+def _cos_tilt(quat_wxyz):
+    return float(1 - 2 * (quat_wxyz[1] ** 2 + quat_wxyz[2] ** 2))
+
+
+def _yaw(quat_wxyz):
+    w, x, y, z = quat_wxyz
+    return float(np.arctan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z)))
+
+
+def _axis_angle_quat(axis, angle):
+    axis = np.asarray(axis, dtype=np.float64)
+    axis = axis / max(np.linalg.norm(axis), 1e-12)
+    return np.concatenate(([np.cos(angle / 2)], np.sin(angle / 2) * axis))
+
+
+def _small_rotation(rng, std_rad):
+    """A random rotation with each axis angle ~ N(0, std)."""
+    v = rng.normal(0.0, std_rad, 3)
+    angle = np.linalg.norm(v)
+    return np.array([1.0, 0, 0, 0]) if angle < 1e-12 else _axis_angle_quat(v, angle)
+
+
+class SimulatedMotive:
+    """Frames of a rigid body on the pelvis, as Motive would stream them (a mocap source)."""
+
+    def __init__(self, rng, *, noise, latency, offset_error, rotation_error_deg, occlusions, duration):
+        from mimic2real.mocap import natnet
+
+        self.natnet = natnet
+        self.rng = rng
+        self.noise = noise
+        self.latency = latency
+        # The rigid body's true placement differs from the calibration the estimator is given.
+        direction = rng.normal(size=3)
+        self.true_offset = RIGID_BODY_OFFSET + offset_error * direction / np.linalg.norm(direction)
+        axis = rng.normal(size=3)
+        self.true_rotation = _axis_angle_quat(axis, np.radians(rotation_error_deg))
+        self.occlusions = []
+        for count, shortest, longest in occlusions:
+            for _ in range(count):
+                length = rng.uniform(shortest, longest)
+                start = rng.uniform(1.0, max(1.0, duration - length))
+                self.occlusions.append((start, start + length))
+        self.queue = deque()
+        self.number = 0
+        self.next_capture = None
+
+    def open(self):
+        pass
+
+    def close(self):
+        pass
+
+    def capture(self, t, pelvis_pos, pelvis_quat):
+        from mimic2real.deploy.official_supermimic import quat_apply, quat_multiply
+
+        if self.next_capture is None:
+            self.next_capture = t
+        while self.next_capture <= t + 1e-9:
+            self.number += 1
+            tracked = not any(a <= self.next_capture < b for a, b in self.occlusions)
+            position = pelvis_pos + quat_apply(pelvis_quat, self.true_offset) + self.rng.normal(0, self.noise, 3)
+            quaternion = quat_multiply(pelvis_quat, self.true_rotation)
+            body = self.natnet.Body(BODY_ID, position, quaternion, tracked=tracked)
+            frame = self.natnet.Frame(number=self.number, bodies=[body], latency=self.latency)
+            self.queue.append((self.next_capture + self.latency, frame))
+            self.next_capture += 1.0 / MOCAP_RATE
+
+    def poll(self, now):
+        frames = []
+        while self.queue and self.queue[0][0] <= now + 1e-9:
+            frames.append(self.queue.popleft()[1])
+        return frames
+
+    def occluded_fraction(self, duration):
+        return sum(min(b, duration) - min(a, duration) for a, b in self.occlusions) / max(duration, 1e-9)
+
+
+class Disturbances:
+    """Replaces the environment's step and get_data to add the condition's disturbances."""
+
+    def __init__(self, env, parts, rng, *, clamp, duration, uses_pelvis_position):
+        import mujoco
+
+        from mimic2real.deploy.official_supermimic import quat_multiply
+
+        self.mujoco = mujoco
+        self.quat_multiply = quat_multiply
+        self.env, self.parts, self.rng = env, parts, rng
+        self.model, self.data = env.model, env.data
+        self.clamp = clamp
+        self.time = 0.0
+        self.limits = np.asarray(env.position_limits, dtype=np.float64)
+        self.overshoot_steps = 0
+        self.steps = 0
+        self.original_step = env.step
+        self.original_get_data = env.get_data
+        n = env.num_dofs
+        self.kp = np.asarray(env.stiffness, dtype=np.float64).copy()
+        self.kd = np.asarray(env.damping, dtype=np.float64).copy()
+        if "gains" in parts:
+            self.kp *= rng.uniform(0.85, 1.15, n)
+            self.kd *= rng.uniform(0.85, 1.15, n)
+        self.delay_substeps = int(round(0.015 / env.sim_dt)) if "latency" in parts else 0
+        self.previous_target = None
+        if "mass" in parts:
+            torso = self.model.body("torso_link").id
+            pelvis = self.model.body("pelvis").id
+            self.model.body_mass[torso] += 2.0
+            self.model.body_ipos[pelvis][0] += 0.03
+        if "friction" in parts:
+            floor = [i for i in range(self.model.ngeom) if self.model.geom_bodyid[i] == 0]
+            feet = {self.model.body(f"{s}_ankle_roll_link").id for s in ("left", "right")}
+            for i in range(self.model.ngeom):
+                if i in floor or self.model.geom_bodyid[i] in feet:
+                    self.model.geom_friction[i, 0] = 0.25
+        self.push_times = []
+        if "push" in parts:
+            t = rng.uniform(2.0, 4.0)
+            while t < duration:
+                self.push_times.append(t)
+                t += rng.uniform(2.0, 4.0)
+        self.pushes = 0
+        # Sensor biases, fixed for the episode.
+        self.sensors = "sensors" in parts
+        if self.sensors:
+            self.tilt_bias = _small_rotation(rng, np.radians(1.0) / np.sqrt(3))
+            self.gyro_bias = rng.normal(0, 0.02, 3)
+            self.encoder_bias = rng.uniform(-0.01, 0.01, n)
+        self.imu_ids = (self._sensor("imu-pelvis-linear-acceleration"), self._sensor("imu-pelvis-angular-velocity"))
+        mocap = [p for p in ("mocap_harsh", "mocap") if p in parts]
+        self.motive = self.odometry = None
+        if mocap and uses_pelvis_position:
+            self._start_mocap(MOCAP[mocap[0]], duration)
+        env.step = self.step
+        env.get_data = self.get_data
+
+    def _sensor(self, name):
+        sensor = self.model.sensor(name)
+        return int(sensor.adr[0]), int(sensor.dim[0])
+
+    def _imu(self):
+        (a, na), (g, ng) = self.imu_ids
+        return self.data.sensordata[a:a + na].copy(), self.data.sensordata[g:g + ng].copy()
+
+    def _pelvis(self):
+        return self.data.qpos[:3].copy(), self.data.qpos[3:7].copy()
+
+    def _start_mocap(self, spec, duration):
+        from mimic2real.mocap.odometry import MocapOdometry, MocapSettings
+
+        self.motive = SimulatedMotive(self.rng, duration=duration, **spec)
+        settings = MocapSettings(body_id=BODY_ID, mount_offset=tuple(-RIGID_BODY_OFFSET))
+        self.odometry = MocapOdometry(settings, source=self.motive, clock=lambda: self.time, start=False)
+        # The robot stands still before tracking starts: fill the estimator with that.
+        pos, quat = self._pelvis()
+        acc, gyro = self._imu()
+        for k in range(30):
+            t = -0.3 + k * 0.01
+            self.time = t
+            self.motive.capture(t, pos, quat)
+            self.odometry.add_imu(t, acc, gyro)
+            self.odometry.poll()
+        self.time = 0.0
+        self.odometry.poll()
+        self.odometry.update()
+        self.odometry.set_zero()
+        self.valid_ticks = 0
+        self.ticks = 0
+
+    def step(self, pd_target, hand_pose=None):
+        env, data = self.env, self.data
+        target = np.asarray(pd_target, dtype=np.float64)
+        clamped = np.clip(target, self.limits[:, 0], self.limits[:, 1])
+        self.steps += 1
+        if np.any(clamped != target):
+            self.overshoot_steps += 1
+        target = clamped if self.clamp else target
+        if self.previous_target is None:
+            self.previous_target = target
+        for substep in range(env.sim_decimation):
+            active = self.previous_target if substep < self.delay_substeps else target
+            torque = (active - env.dof_pos) * self.kp - env.dof_vel * self.kd
+            torque = np.clip(torque, -env.torque_limits, env.torque_limits)
+            data.ctrl[:] = 0.0
+            data.ctrl[env._dof_actuator_indices] = torque
+            if self.push_times and self.time >= self.push_times[0]:
+                self.push_times.pop(0)
+                data.qvel[0:2] += self.rng.uniform(-0.5, 0.5, 2)
+                data.qvel[3:6] += self.rng.uniform(-0.5, 0.5, 3)
+                self.pushes += 1
+            self.mujoco.mj_step(self.model, data)
+            self.time += env.sim_dt
+            env.update(simple=True)
+            if self.odometry is not None:
+                acc, gyro = self._imu()
+                self.odometry.add_imu(self.time, acc, gyro)
+                pos, quat = self._pelvis()
+                self.motive.capture(self.time, pos, quat)
+                self.odometry.poll()
+        self.previous_target = target
+        env.update(simple=False)
+
+    def get_data(self):
+        env_data = self.original_get_data()
+        truth_quat = env_data.base_quat.copy()  # xyzw, born-place aligned
+        if self.sensors:
+            rng = self.rng
+            noise = self.quat_multiply(_small_rotation(rng, np.radians(0.5) / np.sqrt(3)), self.tilt_bias)
+            q = env_data.base_quat[[3, 0, 1, 2]]
+            env_data.base_quat = self.quat_multiply(noise, q)[[1, 2, 3, 0]].astype(np.float32)
+            if env_data.get("torso_quat") is not None:
+                t = env_data.torso_quat[[3, 0, 1, 2]]
+                env_data.torso_quat = self.quat_multiply(noise, t)[[1, 2, 3, 0]].astype(np.float32)
+            env_data.base_ang_vel = (env_data.base_ang_vel + self.gyro_bias + rng.normal(0, 0.05, 3)).astype(np.float32)
+            env_data.dof_pos = (env_data.dof_pos + self.encoder_bias + rng.normal(0, 0.005, len(self.kp))).astype(
+                np.float32
+            )
+            env_data.dof_vel = (env_data.dof_vel + rng.normal(0, 0.2, len(self.kp))).astype(np.float32)
+        if self.odometry is not None:
+            self.odometry.update()
+            self.ticks += 1
+            self.valid_ticks += int(self.odometry.is_valid)
+            env_data.base_pos = self.odometry.pos.astype(np.float32)
+            env_data.odom_quat = self.odometry.quat.astype(np.float32)
+            env_data.odom_valid = self.odometry.is_valid
+        else:
+            env_data.odom_quat = truth_quat
+            env_data.odom_valid = True
+        return env_data
+
+
+def run_episode(config, motion, condition, seed, *, policy_dir=None, checkpoint=None, steps=1500, clamp=True,
+                trace=None):
+    """One episode; returns the report (a dict). ``trace``: write per-tick arrays to this .npz."""
+    import mujoco_viewer
+
+    mujoco_viewer.MujocoViewer = _HeadlessViewer
+    import robojudo.pipeline
+    from robojudo.config.config_manager import ConfigManager
+
+    import mimic2real.deploy.g1_supermimic_cfg  # noqa: F401  (registers the configs)
+    from mimic2real.deploy.official_supermimic import ReferenceMotion
+
+    parts = parts_of(condition)
+    key = f"{condition}|{Path(motion).name}|{seed}".encode()
+    rng = np.random.default_rng([seed, int(hashlib.sha256(key).hexdigest()[:8], 16)])
+    cfg = ConfigManager(config_name=config).get_cfg()
+    if not cfg.env.is_sim:
+        raise SystemExit(f"{config} is a hardware config; this tool is for simulation only")
+    cfg.ctrl = []
+    update = {"motion_file": Path(motion).resolve()}
+    if policy_dir is not None:
+        update["policy_dir"] = Path(policy_dir).resolve()
+    if checkpoint is not None:
+        update["checkpoint"] = Path(checkpoint).resolve()
+    cfg.policy = cfg.policy.model_copy(update=update)
+    if hasattr(cfg.env, "visualize_extras"):
+        cfg.env.visualize_extras = False
+    cfg.env.random_heading = False
+    started = time.perf_counter()
+    pipeline = getattr(robojudo.pipeline, cfg.pipeline_type)(cfg=cfg)
+    env = pipeline.env
+    policy = pipeline._inner_policy()
+    reference = ReferenceMotion(motion, list(env.joint_names))
+    length = min(reference.length, steps)
+    uses_position = hasattr(policy, "pelvis_pose")
+    disturbances = Disturbances(
+        env, parts, rng, clamp=clamp, duration=length / 50.0, uses_pelvis_position=uses_position
+    )
+    feet = [env.model.body(f"{side}_ankle_roll_link").id for side in ("left", "right")]
+    heights, tilts, joint_errors, pelvis_xy, reference_pelvis, step_ms = [], [], [], [], [], []
+    fell_at, reason = None, None
+    start_yaw = reference_start_yaw = None
+    foot_slip = []
+    traced = {}
+    for step in range(length):
+        t0 = time.perf_counter()
+        pipeline.step()
+        step_ms.append(1000 * (time.perf_counter() - t0))
+        quat = env.data.qpos[3:7]
+        height = float(env.data.qpos[2])
+        if not np.isfinite(env.data.qpos).all():
+            fell_at, reason = step, "non-finite state"
+            break
+        frame = min(max(policy.timestep - 1, 0), reference.length - 1)
+        heights.append(height)
+        pelvis_xy.append(env.data.qpos[:2].copy())
+        reference_pelvis.append(reference.root_pos[frame])
+        if start_yaw is None:
+            start_yaw, reference_start_yaw = _yaw(quat), _yaw(reference.root_quat[frame])
+        tilts.append(float(np.degrees(np.arccos(np.clip(_cos_tilt(quat), -1, 1)))))
+        joint_errors.append(float(np.abs(np.asarray(env.dof_pos) - reference.joint_pos[frame]).mean()))
+        foot_slip.append(env.data.xpos[feet].copy())
+        if trace is not None:
+            traced.setdefault("pelvis_pos", []).append(env.data.qpos[:3].copy())
+            traced.setdefault("pelvis_quat_wxyz", []).append(env.data.qpos[3:7].copy())
+            traced.setdefault("frame", []).append(frame)
+            if disturbances.odometry is not None:
+                o = disturbances.odometry
+                traced.setdefault("odometry_pos", []).append(o.pos)
+                traced.setdefault("odometry_quat_xyzw", []).append(o.quat)
+                traced.setdefault("odometry_valid", []).append(o.is_valid)
+                traced.setdefault("odometry_world_pos", []).append(
+                    o.world_position if o.world_position is not None else np.full(3, np.nan))
+        height_error = abs(height - reference.root_pos[frame][2])
+        gravity_error = abs(_cos_tilt(quat) - _cos_tilt(reference.root_quat[frame]))
+        if height_error > 0.25 or gravity_error > 0.8:
+            fell_at, reason = step, "pelvis height" if height_error > 0.25 else "tilt"
+            break
+    turn = start_yaw - reference_start_yaw
+    rotation = np.array([[np.cos(turn), -np.sin(turn)], [np.sin(turn), np.cos(turn)]])
+    robot_path = np.asarray(pelvis_xy) - pelvis_xy[0]
+    reference_path = (np.asarray(reference_pelvis)[:, :2] - reference_pelvis[0][:2]) @ rotation.T
+    drift = np.linalg.norm(robot_path - reference_path, axis=1)
+    mocap = None
+    if disturbances.odometry is not None:
+        mocap = {
+            "valid_tick_fraction": round(disturbances.valid_ticks / max(disturbances.ticks, 1), 3),
+            "occluded_fraction": round(disturbances.motive.occluded_fraction(len(heights) / 50.0), 3),
+            "frames": disturbances.odometry.counts["frames"],
+        }
+    report = {
+        "config": config,
+        "policy": str(policy_dir or checkpoint or getattr(cfg.policy, "checkpoint", "")),
+        "motion": Path(motion).stem,
+        "condition": condition,
+        "seed": seed,
+        "steps_planned": length,
+        "steps": len(heights),
+        "fell": fell_at is not None,
+        "fell_at_s": None if fell_at is None else round(fell_at / 50.0, 2),
+        "fall_reason": reason,
+        "joint_error_mean_rad": round(float(np.mean(joint_errors)), 4),
+        "drift_max_m": round(float(drift.max()), 3),
+        "drift_end_m": round(float(drift[-1]), 3),
+        "drift_mean_m": round(float(drift.mean()), 3),
+        "tilt_max_deg": round(max(tilts), 1),
+        "pushes": disturbances.pushes,
+        "pd_target_beyond_limits_fraction": round(disturbances.overshoot_steps / max(disturbances.steps, 1), 4),
+        "mocap": mocap,
+        "step_ms_median": round(float(np.median(step_ms)), 2),
+        "wall_s": round(time.perf_counter() - started, 1),
+    }
+    if trace is not None:
+        np.savez(trace, **{k: np.asarray(v) for k, v in traced.items()})
+    env.shutdown()
+    return report
+
+
+def _worker(job):
+    """One sweep episode in a worker process; RoboJuDo's prints go to the worker's log."""
+    log = job.pop("log")
+    with open(log, "a") as stream:
+        os.dup2(stream.fileno(), 1)
+        os.dup2(stream.fileno(), 2)
+        try:
+            return {"job": job["id"], "report": run_episode(**job["episode"])}
+        except Exception as exc:  # reported, the sweep goes on
+            return {"job": job["id"], "error": f"{type(exc).__name__}: {exc}"}
+
+
+def _summary(reports):
+    def stats(group):
+        fell = [r["fell"] for r in group]
+        up = [r for r in group if not r["fell"]]
+        return {
+            "episodes": len(group),
+            "falls": int(sum(fell)),
+            "fall_rate": round(float(np.mean(fell)), 3),
+            "joint_error_mean_rad": round(float(np.mean([r["joint_error_mean_rad"] for r in group])), 4),
+            "drift_max_m_median": round(float(np.median([r["drift_max_m"] for r in group])), 3),
+            "drift_end_m_median_upright": round(float(np.median([r["drift_end_m"] for r in up])), 3) if up else None,
+            "tilt_max_deg_median": round(float(np.median([r["tilt_max_deg"] for r in group])), 1),
+        }
+
+    by_condition, by_motion = {}, {}
+    for r in reports:
+        by_condition.setdefault((r["name"], r["condition"]), []).append(r)
+        by_motion.setdefault((r["name"], r["motion"], r["condition"]), []).append(r)
+    return {
+        "by_condition": [{"policy": k[0], "condition": k[1], **stats(v)} for k, v in sorted(by_condition.items())],
+        "by_motion": [
+            {"policy": k[0], "motion": k[1], "condition": k[2], **stats(v)} for k, v in sorted(by_motion.items())
+        ],
+    }
+
+
+def _markdown(summary, conditions, names):
+    lines = ["| condition | " + " | ".join(f"{n}: falls" for n in names) + " | "
+             + " | ".join(f"{n}: joint err (rad)" for n in names) + " | "
+             + " | ".join(f"{n}: drift max (m, median)" for n in names) + " |"]
+    lines.append("|" + "---|" * (1 + 3 * len(names)))
+    rows = {(r["policy"], r["condition"]): r for r in summary["by_condition"]}
+    for c in conditions:
+        cells = []
+        for field in ("falls", "joint_error_mean_rad", "drift_max_m_median"):
+            for n in names:
+                r = rows.get((n, c))
+                if r is None:
+                    cells.append("")
+                elif field == "falls":
+                    cells.append(f"{r['falls']}/{r['episodes']}")
+                else:
+                    cells.append(str(r[field]))
+        lines.append(f"| {c} | " + " | ".join(cells) + " |")
+    return "\n".join(lines) + "\n"
+
+
+def sweep(args):
+    import multiprocessing as mp
+    from concurrent.futures import ProcessPoolExecutor, as_completed
+
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    policies = []
+    for spec in args.policy:
+        name, config, *rest = spec.split(":", 2)
+        policies.append((name, config, rest[0] if rest else None))
+    names = [p[0] for p in policies]
+    jobs = []
+    for name, config, location in policies:
+        for motion in args.motion:
+            for condition in args.condition:
+                for seed in range(1, args.seeds + 1):
+                    episode = {"config": config, "motion": str(Path(motion).resolve()), "condition": condition,
+                               "seed": seed, "steps": args.steps, "clamp": not args.no_clamp}
+                    if location is not None:
+                        key = "policy_dir" if Path(location).is_dir() else "checkpoint"
+                        episode[key] = str(Path(location).resolve())
+                    jobs.append({"id": f"{name}|{Path(motion).stem}|{condition}|{seed}", "name": name,
+                                 "episode": episode})
+    episodes_file = out / "episodes.jsonl"
+    done = {}
+    if episodes_file.exists():
+        for line in episodes_file.read_text().splitlines():
+            record = json.loads(line)
+            done[record["job"]] = record
+    todo = [j for j in jobs if j["id"] not in done]
+    (out / "sweep.json").write_text(json.dumps({"argv": sys.argv, "jobs": len(jobs)}, indent=2) + "\n")
+    print(f"{len(jobs)} episodes, {len(todo)} to run on {args.jobs} processes", file=sys.stderr)
+    logs = out / "logs"
+    logs.mkdir(exist_ok=True)
+    with ProcessPoolExecutor(args.jobs, mp_context=mp.get_context("spawn")) as pool, episodes_file.open("a") as sink:
+        futures = []
+        for index, job in enumerate(todo):
+            job = dict(job, log=str(logs / f"worker_{index % args.jobs}.log"))
+            futures.append(pool.submit(_worker, {k: job[k] for k in ("id", "episode", "log")}))
+        for count, future in enumerate(as_completed(futures), 1):
+            record = future.result()
+            record["name"] = record["job"].split("|")[0]
+            done[record["job"]] = record
+            sink.write(json.dumps(record) + "\n")
+            sink.flush()
+            if "error" in record:
+                print(f"[{count}/{len(todo)}] {record['job']}: ERROR {record['error']}", file=sys.stderr)
+            elif count % 20 == 0 or count == len(todo):
+                print(f"[{count}/{len(todo)}] done", file=sys.stderr)
+    reports = [dict(r["report"], name=r["name"]) for r in done.values() if "report" in r]
+    errors = [r for r in done.values() if "error" in r]
+    summary = _summary(reports)
+    summary["errors"] = [{"job": r["job"], "error": r["error"]} for r in errors]
+    (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    (out / "summary.md").write_text(_markdown(summary, args.condition, names))
+    print((out / "summary.md").read_text())
+    if errors:
+        print(f"{len(errors)} episodes failed to run; see summary.json", file=sys.stderr)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    commands = parser.add_subparsers(dest="command", required=True)
+    run = commands.add_parser("run", help="one episode, JSON report on stdout")
+    run.add_argument("-c", "--config", required=True)
+    run.add_argument("--policy-dir", type=Path)
+    run.add_argument("--checkpoint", type=Path)
+    run.add_argument("--motion", required=True)
+    run.add_argument("--condition", default="nominal")
+    run.add_argument("--seed", type=int, default=1)
+    run.add_argument("--steps", type=int, default=1500, help="at most this many 50 Hz ticks")
+    run.add_argument("--no-clamp", action="store_true", help="do not clamp PD targets to the joint limits")
+    run.add_argument("--trace", type=Path, help="write per-tick pelvis and odometry arrays to this .npz")
+    many = commands.add_parser("sweep", help="policies x motions x conditions x seeds in parallel")
+    many.add_argument("--out", required=True)
+    many.add_argument("--policy", action="append", required=True,
+                      help="name:config[:policy folder or checkpoint]")
+    many.add_argument("--motion", action="append", required=True)
+    many.add_argument("--condition", action="append", required=True)
+    many.add_argument("--seeds", type=int, default=3)
+    many.add_argument("--steps", type=int, default=1500)
+    many.add_argument("--jobs", type=int, default=8)
+    many.add_argument("--no-clamp", action="store_true")
+    args = parser.parse_args()
+    for condition in getattr(args, "condition", []) if args.command == "sweep" else [args.condition]:
+        parts_of(condition)
+    if args.command == "sweep":
+        sweep(args)
+        return
+    report_fd = os.dup(1)
+    os.dup2(2, 1)
+    report = run_episode(args.config, args.motion, args.condition, args.seed, policy_dir=args.policy_dir,
+                         checkpoint=args.checkpoint, steps=args.steps, clamp=not args.no_clamp, trace=args.trace)
+    with os.fdopen(report_fd, "w") as stream:
+        stream.write(json.dumps(report, indent=2) + "\n")
+
+
+if __name__ == "__main__":
+    main()

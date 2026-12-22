@@ -1,8 +1,9 @@
 # Deployment
 
 The robot commands are in the [README](../README.md#3-sim2real). This page has the checklist to go
-through first, motion capture, the official SuperMimic policy that reads the pelvis position, what
-was changed to control the robot from macOS, and how the simulated robot works.
+through first, motion capture, the official SuperMimic policy that reads the pelvis position, the
+simulation check to run before it goes on the robot, what was changed to control the robot from
+macOS, and how the simulated robot works.
 
 ## Before running on the robot
 
@@ -212,6 +213,27 @@ is the IMU's.
   robot towards a stale position. `--mocap-stop-on-loss` damps the robot instead.
 - `g1_official_supermimic_motion` is the same policy in RoboJuDo's MuJoCo simulation, where the pose
   is the simulator's.
+
+## Simulation check
+
+`tools/sim_check.py` plays reference clips with one or more policy configs in RoboJuDo's MuJoCo
+simulation, headless, under named disturbances: sensor noise and bias, 15 ms latency, gain errors,
+extra mass, low friction, pushes, and the pelvis pose from a simulated Motive (noise, latency, a
+rigid body off its calibration, occlusions) through this repository's own estimator, as on the
+robot. Each episode reports a fall (the training failure test), the joint tracking error and the
+pelvis drift from the reference. `--help` lists the conditions.
+
+```bash
+.venv-deploy/bin/python tools/sim_check.py sweep --out outputs/sim_check/<name> \
+  --policy official:g1_official_supermimic_motion:policies/official_supermimic \
+  --policy released:g1_supermimic_motion \
+  --motion data/motions/<clip>.npz --condition nominal --condition realistic --condition harsh \
+  --seeds 5 --jobs 12
+```
+
+The sweep resumes from `episodes.jsonl` and writes `summary.md` per policy and condition, and per
+policy, clip and condition. Policies that do not read the pelvis position behave the same with and
+without the motion-capture disturbances.
 
 ## Other motions
 
