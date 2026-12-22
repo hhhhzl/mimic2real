@@ -5,6 +5,7 @@
 # Downloaded data and generated artifacts
 /data/
 /outputs/
+/policies/
 /logs/
 /assets/*.mjb
 

@@ -3,16 +3,22 @@
   g1_supermimic_motion_real      released checkpoint, real robot
   g1_supermimic_motion_mac       checkpoint trained on this Mac, simulation
   g1_supermimic_motion_real_mac  checkpoint trained on this Mac, real robot
+  g1_official_supermimic_motion       official SuperMimic actor with the root-position goal, simulation
+  g1_official_supermimic_motion_real  the same on the real robot; needs motion capture (--mocap-body)
 
 The simulation config of the released checkpoint, g1_supermimic_motion, is RoboJuDo's own.
+The official SuperMimic actor comes as an exported folder (policy_manifest.json,
+policy_weights.npz; mimic2real.deploy.official_supermimic), by default in
+policies/official_supermimic/; tools/run_robot.py --policy-dir picks another.
 
 The real-robot configs take motion capture as odometry when asked (``tools/run_robot.py
 --mocap-body``): ``G1MocapRealEnvCfg`` adds ``odometry_type="MOCAP"`` and its settings.
 """
 
+from pathlib import Path
 from typing import Literal
 
-from pydantic import model_validator
+from pydantic import Field, model_validator
 from robojudo.config import cfg_registry
 from robojudo.config.g1.env.g1_real_env_cfg import G1RealEnvCfg, G1UnitreeCfg
 from robojudo.config.g1.g1_supermimic_cfg import g1_supermimic_motion
@@ -22,14 +28,19 @@ from robojudo.config.g1.policy.g1_supermimic_policy_cfg import (
 )
 from robojudo.controller.ctrl_cfgs import UnitreeCtrlCfg
 from robojudo.environment import env_registry
+from robojudo.policy import policy_registry
+from robojudo.policy.policy_cfgs import PolicyCfg
+from robojudo.tools.tool_cfgs import DoFConfig
 
 from mimic2real.mocap.odometry import MocapSettings
-from mimic2real.upstream import LAFAN_NPZ_DIR, RELEASED_POLICY, SUPERMIMIC_ROOT
+from mimic2real.upstream import LAFAN_NPZ_DIR, RELEASED_POLICY, SUPERMIMIC_ROOT, WORKSPACE
 
 # Loaded on first use, so simulation configs do not need unitree_sdk2py.
 env_registry.add("UnitreeSdkEnv", "mimic2real.deploy.unitree_env")
+policy_registry.add("OfficialSuperMimicMotionPolicy", "mimic2real.deploy.official_supermimic_policy")
 
 MAC_POLICY = SUPERMIMIC_ROOT / "outputs/supermimic/m2_aligned/policy_best.pt"
+OFFICIAL_POLICY = WORKSPACE / "policies/official_supermimic"
 SIM_MOTION = LAFAN_NPZ_DIR / "dance1_subject1.npz"
 REAL_MOTION = LAFAN_NPZ_DIR / "walk1_subject1.npz"
 
@@ -104,3 +115,52 @@ class g1_supermimic_motion_real_mac(g1_supermimic_motion_real):
     """g1_supermimic_motion_real with the Mac-trained checkpoint."""
 
     policy: G1SuperMimicMotionPolicyCfg = G1SuperMimicMotionPolicyCfg(checkpoint=MAC_POLICY, motion_file=REAL_MOTION)
+
+
+class G1OfficialSuperMimicPolicyCfg(PolicyCfg):
+    """The official SuperMimic actor (mimic2real.deploy.official_supermimic_policy).
+
+    Gains, default pose and action scales are SuperMimic's training ones (the same as the
+    released checkpoint's); the policy checks its export against them.
+    """
+
+    robot: str = "g1"
+    policy_type: str = "OfficialSuperMimicMotionPolicy"
+    disable_autoload: bool = True
+    freq: Literal[50] = 50
+    history_length: Literal[10] = 10
+    obs_dof: DoFConfig = G1SuperMimicDoF()
+    action_dof: DoFConfig = G1SuperMimicDoF()
+    action_scales: list[float] = G1SuperMimicMotionPolicyCfg.model_fields["action_scales"].default
+    policy_dir: Path = OFFICIAL_POLICY
+    motion_file: Path = SIM_MOTION
+    torch_num_threads: int = Field(default=1, ge=1)
+    loop_motion: bool = False
+    # Stop if the environment gives no odometry orientation (odom_quat): set on the robot,
+    # where base_pos without motion capture is not the pelvis position.
+    require_odometry: bool = False
+
+    @property
+    def policy_file(self) -> str:
+        return str(self.policy_dir)
+
+
+@cfg_registry.register
+class g1_official_supermimic_motion(g1_supermimic_motion):
+    """g1_supermimic_motion with the official SuperMimic actor; the goal's pelvis pose comes from
+    the simulator."""
+
+    policy: G1OfficialSuperMimicPolicyCfg = G1OfficialSuperMimicPolicyCfg()
+
+
+@cfg_registry.register
+class g1_official_supermimic_motion_real(g1_supermimic_motion_real):
+    """g1_supermimic_motion_real with the official SuperMimic actor, which reads the pelvis
+    position: the pelvis pose comes from motion capture. tools/run_robot.py refuses the config
+    without --mocap-body, and the policy stops at its first tick if the environment gives no
+    motion-capture orientation (``odom_quat``)."""
+
+    policy: G1OfficialSuperMimicPolicyCfg = G1OfficialSuperMimicPolicyCfg(
+        motion_file=REAL_MOTION, require_odometry=True
+    )
+    mocap_required: bool = True

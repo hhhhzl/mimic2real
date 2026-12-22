@@ -299,6 +299,16 @@ class UnitreeSdkEnv(Environment):
             self.command_damping(self.cfg_env.unitree.shutdown_damping)
             raise RuntimeError("UnitreeSdkEnv lost motion capture (stop_on_loss); damping commands were sent")
 
+    def get_data(self):
+        """RoboJuDo's environment data; with motion capture also ``odom_quat`` (the pelvis
+        orientation, x y z w, in the frame of ``base_pos``) and ``odom_valid`` (a tracked pose
+        within the timeout), for policies whose goal needs the pelvis pose."""
+        env_data = super().get_data()
+        if self.mocap_odometry is not None:
+            env_data["odom_quat"] = self.mocap_odometry.quat
+            env_data["odom_valid"] = self.mocap_odometry.is_valid
+        return env_data
+
     # -- state ------------------------------------------------------------------
     def SportStateHandler(self, msg: SportModeState):
         self.sport_state = msg

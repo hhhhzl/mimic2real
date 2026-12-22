@@ -11,11 +11,13 @@ and differs from the original in these points:
     outputs/robot_logs/<UTC time>_<config>/ (--record-dir to choose, --no-record to turn off);
   * --mocap-body takes the pelvis from motion capture (OptiTrack Motive) as odometry, read
     and recorded every tick (mimic2real.mocap; docs/deployment.md, "Motion capture");
+  * --policy-dir picks the exported official SuperMimic policy, whose configs need --mocap-body;
   * RoboJuDo's own recorder and the GR00T options are left out.
 
 Usage:
   .venv-deploy/bin/python tools/run_robot.py -c g1_supermimic_motion_real --net-if en7
       [--motion dance2_subject5 | --motion data/motions/synthetic_sway.npz]
+      [--policy-dir policies/official_supermimic]   (g1_official_supermimic_motion_real, needs --mocap-body)
       [--record-dir outputs/robot_logs/<name> | --no-record]
       [--mocap-body <Streaming ID> (--mocap-server <Motive's address> | --mocap-relayed)]
 """
@@ -55,6 +57,8 @@ def parse_args():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("-c", "--config", required=True, help="name of the config class to use")
     parser.add_argument("--net-if", help="robot-facing network interface instead of the config's")
+    parser.add_argument("--policy-dir", type=Path,
+                        help="exported official SuperMimic policy folder instead of the config's")
     parser.add_argument("--motion", help="reference clip instead of the config's: a .npz path, or a clip name "
                         "looked up in the folder of the config's own clip")
     record = parser.add_mutually_exclusive_group()
@@ -112,6 +116,15 @@ def load_config(args):
             raise SystemExit(f"motion clip not found: {motion}")
         cfg.policy = cfg.policy.model_copy(update={"motion_file": motion.resolve()})
         logger.info(f"Using motion: {cfg.policy.motion_file}")
+    if args.policy_dir is not None:
+        if not hasattr(cfg.policy, "policy_dir"):
+            raise SystemExit(f"--policy-dir applies to the official SuperMimic configs; {args.config} has none")
+        if not (args.policy_dir / "policy_manifest.json").is_file():
+            raise SystemExit(f"no policy_manifest.json in {args.policy_dir}")
+        cfg.policy = cfg.policy.model_copy(update={"policy_dir": args.policy_dir.resolve()})
+        logger.info(f"Using policy: {cfg.policy.policy_dir}")
+    if getattr(cfg, "mocap_required", False) and args.mocap_body is None:
+        raise SystemExit(f"{args.config} reads the pelvis position: start it with motion capture (--mocap-body)")
     if args.mocap_body is not None:
         from mimic2real.deploy.g1_supermimic_cfg import G1MocapRealEnvCfg
 

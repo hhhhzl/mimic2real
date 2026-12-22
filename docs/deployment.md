@@ -1,8 +1,8 @@
 # Deployment
 
 The robot commands are in the [README](../README.md#3-sim2real). This page has the checklist to go
-through first, motion capture, what was changed to control the robot from macOS, and how the
-simulated robot works.
+through first, motion capture, the official SuperMimic policy that reads the pelvis position, what
+was changed to control the robot from macOS, and how the simulated robot works.
 
 ## Before running on the robot
 
@@ -176,6 +176,42 @@ stand in for Motive (`--natnet-to` of `unitree_dds_sim.py`: the pelvis as a rigi
 it, 1 mm noise, 6.7 ms latency). It hides the markers for 0.3 s once, and its summary compares the
 recorded estimate with the simulator's truth. Run it with and without `--mocap` and compare the
 frame drops before the first run on the robot.
+
+## Policies that read the pelvis position
+
+The official SuperMimic actor trained with a root-position goal reads the same onboard sensors as the
+released checkpoint (projected gravity, pelvis gyro, joint positions and velocities, last action;
+ten 50 Hz rows) plus a 670-D goal: for the reference frames t, t+5, ..., t+45, the joint positions and
+velocities, and the reference pelvis position and orientation in the robot's pelvis frame. That
+position and orientation come from the pelvis pose, so on the robot they need motion capture.
+`mimic2real/deploy/official_supermimic.py` builds the observation and the goal and runs the exported
+network with torch on the CPU (about 8 ms a tick on one thread). `official_supermimic_policy.py` is the
+RoboJuDo policy around it.
+
+**The policy files.** Copy the export folder (`policy_manifest.json`, `policy_weights.npz`,
+`native_policy_oracle.npz`) to `policies/official_supermimic/`, or point `--policy-dir` at it. The
+folder is not tracked. Loading checks the weights' SHA-256 against the manifest, the goal layout, and
+that the joint order, default pose and action scales match the configured G1 gains.
+
+**The goal on the robot.** At the first tick the reference is turned and shifted so that its pelvis
+has the robot's heading and floor position. Heights stay as recorded, so `base_pos` must be the
+pelvis height above the floor: measure the rigid body's offset from the pelvis and pass it as
+`--mocap-mount` (with the default 0, the goal sees the markers' height as the pelvis height). The
+orientation in the goal is the motion-capture orientation (`odom_quat`), the tilt in the sensor rows
+is the IMU's.
+
+```bash
+.venv-deploy/bin/python tools/run_robot.py -c g1_official_supermimic_motion_real --net-if en7 \
+  --policy-dir policies/official_supermimic --motion data/motions/<clip>.npz \
+  --mocap-body <ID> --mocap-server <Motive's address> --mocap-mount <X Y Z> --mocap-stop-on-loss
+```
+
+- `run_robot.py` refuses `g1_official_supermimic_motion_real` without `--mocap-body`, and the policy
+  stops if a tick arrives without the motion-capture pose.
+- Without a fresh pose for 0.1 s the estimate holds its last value, and the goal would steer the
+  robot towards a stale position. `--mocap-stop-on-loss` damps the robot instead.
+- `g1_official_supermimic_motion` is the same policy in RoboJuDo's MuJoCo simulation, where the pose
+  is the simulator's.
 
 ## Other motions
 

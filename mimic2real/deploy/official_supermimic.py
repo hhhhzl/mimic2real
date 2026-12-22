@@ -1,0 +1,295 @@
+"""The official SuperMimic actor with an onboard-sensor history and a root-position goal.
+
+The policy comes as a folder with ``policy_manifest.json`` and ``policy_weights.npz``
+(schema ``*.official_supermimic_policy.v1``), exported from a training run of the official
+SuperMimic trainer (github.com/HybridRobotics/supermimic) whose actor reads:
+
+- ``history`` (10, 93): ten control ticks, oldest first, of the sensor observation
+  ``[projected_gravity(3), gyro(3), joint_pos - default(29), joint_vel(29), last_action(29)]``
+  (the trainer's ``_sensor_actor_group``). At the start every row is the first observation.
+- ``goal`` (670): the reference at frames ``t, t+5, ..., t+45`` (clamped to the clip's
+  last frame), laid out ``[joint_pos(29) joint_vel(29)] x 10``, then the reference
+  pelvis position in the robot's pelvis frame (3 x 10), then the reference pelvis
+  orientation relative to the robot's (rotation 6D: the first two columns of the
+  rotation matrix, row by row; 6 x 10). This is the trainer's world-model goal; the
+  official actor drops the position block, this one keeps it.
+
+The action is the network's output ``a``; the joint target is ``a * action_scale +
+action_offset``, and ``a`` is the next observation's last action.
+
+Positions in the goal are metric and not normalized, so the robot's pelvis position
+matters at the centimetre level: on the robot it comes from motion capture. The reference
+is moved once, at the start, onto the robot's heading and floor position (height kept).
+
+Nothing here imports RoboJuDo or a simulator; ``official_supermimic_policy`` wraps it.
+"""
+
+import hashlib
+import json
+from pathlib import Path
+
+import numpy as np
+
+NUM_GOAL_FRAMES = 10
+GOAL_FRAME_STRIDE = 5
+HISTORY_LENGTH = 10
+SCHEMA_SUFFIX = "official_supermimic_policy.v1"
+# The trainer's per-term uniform noise half-widths on the sensor observation.
+SENSOR_NOISE_HALF_WIDTHS = {
+    "projected_gravity": 0.05,
+    "gyro": 0.2,
+    "joint_pos": 0.01,
+    "joint_vel": 0.5,
+    "last_action": 0.0,
+}
+
+
+# -- quaternions, wxyz -------------------------------------------------------------------
+def quat_conjugate(q):
+    q = np.asarray(q, dtype=np.float64)
+    return np.concatenate((q[..., :1], -q[..., 1:]), axis=-1)
+
+
+def quat_multiply(a, b):
+    a, b = np.asarray(a, dtype=np.float64), np.asarray(b, dtype=np.float64)
+    aw, ax, ay, az = np.moveaxis(a, -1, 0)
+    bw, bx, by, bz = np.moveaxis(b, -1, 0)
+    return np.stack(
+        (
+            aw * bw - ax * bx - ay * by - az * bz,
+            aw * bx + ax * bw + ay * bz - az * by,
+            aw * by - ax * bz + ay * bw + az * bx,
+            aw * bz + ax * by - ay * bx + az * bw,
+        ),
+        axis=-1,
+    )
+
+
+def quat_apply(q, v):
+    q, v = np.asarray(q, dtype=np.float64), np.asarray(v, dtype=np.float64)
+    w, xyz = q[..., :1], q[..., 1:]
+    t = 2.0 * np.cross(xyz, v)
+    return v + w * t + np.cross(xyz, t)
+
+
+def quat_matrix(q):
+    q = np.asarray(q, dtype=np.float64)
+    q = q / np.linalg.norm(q, axis=-1, keepdims=True)
+    w, x, y, z = np.moveaxis(q, -1, 0)
+    return np.stack(
+        (
+            np.stack((1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)), axis=-1),
+            np.stack((2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)), axis=-1),
+            np.stack((2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)), axis=-1),
+        ),
+        axis=-2,
+    )
+
+
+def yaw_quat(q):
+    q = np.asarray(q, dtype=np.float64)
+    w, x, y, z = np.moveaxis(q, -1, 0)
+    yaw = np.arctan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
+    zero = np.zeros_like(yaw)
+    return np.stack((np.cos(yaw / 2), zero, zero, np.sin(yaw / 2)), axis=-1)
+
+
+def rotation_6d(q):
+    """First two columns of the rotation matrix, row by row (the trainer's ``quat_to_rot6d``)."""
+    return quat_matrix(q)[..., :, :2].reshape(*np.shape(q)[:-1], 6)
+
+
+# -- the observation -----------------------------------------------------------------------
+def sensor_observation(base_quat_wxyz, gyro, joint_pos_rel, joint_vel, last_action):
+    """One row of the history; ``gyro`` in the pelvis frame, joints in the policy's order."""
+    gravity = quat_apply(quat_conjugate(base_quat_wxyz), np.array([0.0, 0.0, -1.0]))
+    return np.concatenate((gravity, gyro, joint_pos_rel, joint_vel, last_action)).astype(np.float32)
+
+
+class SensorHistory:
+    """The ten-row window; the first row fills it, as at the trainer's episode start."""
+
+    def __init__(self, length=HISTORY_LENGTH):
+        self.length = length
+        self.rows = None
+
+    def reset(self):
+        self.rows = None
+
+    def push(self, row):
+        row = np.asarray(row, dtype=np.float32)
+        if self.rows is None:
+            self.rows = np.repeat(row[None], self.length, axis=0)
+        else:
+            self.rows = np.concatenate((self.rows[1:], row[None]), axis=0)
+        return self.rows
+
+
+# -- the reference -------------------------------------------------------------------------
+class ReferenceMotion:
+    """A 50 fps reference: joint positions and velocities and the pelvis pose, policy order.
+
+    Reads both file layouts: the trainer's (``root_pos_w``, ``root_quat_w``, ``joint_pos``,
+    ``joint_vel``, ``joint_names``) and the tracking file mimic2real plays (``body_pos_w``,
+    ``body_quat_w`` with a ``pelvis`` body, ``joint_pos``, ``joint_vel``, ``joint_names``).
+    """
+
+    def __init__(self, path, joint_names):
+        path = Path(path)
+        with np.load(path, allow_pickle=False) as source:
+            files = set(source.files)
+            stored = [str(name) for name in source["joint_names"].tolist()]
+            if sorted(stored) != sorted(joint_names):
+                raise ValueError(f"{path.name}: joints differ from the policy's")
+            order = [stored.index(name) for name in joint_names]
+            fps = float(np.asarray(source["fps"]).reshape(-1)[0]) if "fps" in files else 50.0
+            if not np.isclose(fps, 50.0):
+                raise ValueError(f"{path.name}: the policy runs at 50 fps, the file has {fps}")
+            if {"root_pos_w", "root_quat_w"} <= files:
+                root_pos, root_quat = source["root_pos_w"], source["root_quat_w"]
+            elif {"body_pos_w", "body_quat_w", "body_names"} <= files:
+                if "quaternion_order" in files and str(source["quaternion_order"]) != "wxyz":
+                    raise ValueError(f"{path.name}: quaternions must be wxyz")
+                pelvis = [str(name) for name in source["body_names"].tolist()].index("pelvis")
+                root_pos, root_quat = source["body_pos_w"][:, pelvis], source["body_quat_w"][:, pelvis]
+            else:
+                raise ValueError(f"{path.name}: no pelvis pose (root_pos_w or body_pos_w)")
+            self.joint_pos = np.asarray(source["joint_pos"], dtype=np.float64)[:, order]
+            self.joint_vel = np.asarray(source["joint_vel"], dtype=np.float64)[:, order]
+        self.root_pos = np.asarray(root_pos, dtype=np.float64)
+        self.root_quat = np.asarray(root_quat, dtype=np.float64)
+        self.root_quat /= np.linalg.norm(self.root_quat, axis=-1, keepdims=True)
+        self.length = len(self.joint_pos)
+        self.name = path.stem
+        if self.length < 2 or not all(
+            np.isfinite(a).all() for a in (self.joint_pos, self.joint_vel, self.root_pos, self.root_quat)
+        ):
+            raise ValueError(f"{path.name}: needs at least two finite frames")
+
+    def window(self, frame):
+        offsets = np.arange(NUM_GOAL_FRAMES) * GOAL_FRAME_STRIDE
+        return np.minimum(int(frame) + offsets, self.length - 1)
+
+
+class MotionGoal:
+    """The 670-D goal for one reference, placed on the robot by ``align``."""
+
+    def __init__(self, motion: ReferenceMotion):
+        self.motion = motion
+        self.heading = np.array([1.0, 0.0, 0.0, 0.0])
+        self.offset = np.zeros(3)
+        self.aligned = False
+
+    def align(self, robot_pos, robot_quat_wxyz, frame=0):
+        """Turn and shift the reference so its pelvis at ``frame`` has the robot's heading and
+        floor position; heights stay as recorded (both measured from the floor)."""
+        frame = min(int(frame), self.motion.length - 1)
+        self.heading = quat_multiply(yaw_quat(robot_quat_wxyz), quat_conjugate(yaw_quat(self.motion.root_quat[frame])))
+        start = self.motion.root_pos[frame] * np.array([1.0, 1.0, 0.0])
+        robot_floor = np.asarray(robot_pos, dtype=np.float64) * np.array([1.0, 1.0, 0.0])
+        self.offset = robot_floor - quat_apply(self.heading, start)
+        self.aligned = True
+
+    def pelvis(self, frames):
+        """The aligned reference pelvis position and orientation at ``frames``."""
+        heading = np.broadcast_to(self.heading, (len(frames), 4))
+        return (
+            quat_apply(heading, self.motion.root_pos[frames]) + self.offset,
+            quat_multiply(heading, self.motion.root_quat[frames]),
+        )
+
+    def __call__(self, frame, robot_pos, robot_quat_wxyz):
+        frames = self.motion.window(frame)
+        content = np.concatenate((self.motion.joint_pos[frames], self.motion.joint_vel[frames]), axis=-1)
+        target_pos, target_quat = self.pelvis(frames)
+        inverse = np.broadcast_to(quat_conjugate(robot_quat_wxyz), (len(frames), 4))
+        relative_pos = quat_apply(inverse, target_pos - np.asarray(robot_pos, dtype=np.float64))
+        relative_ori = rotation_6d(quat_multiply(inverse, target_quat))
+        return np.concatenate((content.reshape(-1), relative_pos.reshape(-1), relative_ori.reshape(-1))).astype(
+            np.float32
+        )
+
+
+# -- the network ---------------------------------------------------------------------------
+class PortableActor:
+    """The exported actor (LayerNorm + exact GELU MLPs), run with torch on the CPU."""
+
+    def __init__(self, directory, threads=1):
+        import torch
+
+        directory = Path(directory)
+        self.manifest = json.loads((directory / "policy_manifest.json").read_text())
+        manifest = self.manifest
+        if not str(manifest.get("schema", "")).endswith(SCHEMA_SUFFIX):
+            raise ValueError(f"{directory}: not an official SuperMimic policy export")
+        if manifest.get("observation_mode") != "proprio" or manifest.get("history_length") != HISTORY_LENGTH:
+            raise ValueError("The policy must read ten rows of onboard sensors")
+        if (manifest.get("goal_frames"), manifest.get("goal_frame_stride")) != (NUM_GOAL_FRAMES, GOAL_FRAME_STRIDE):
+            raise ValueError("The policy's goal window differs from ten frames five apart")
+        self.goal_dimension = int(manifest["task_goal_dimensions"]["motion"])
+        if self.goal_dimension != NUM_GOAL_FRAMES * (2 * manifest["action_dimension"] + 9):
+            raise ValueError("Only the goal with the root position (670-D for 29 joints) is supported")
+        weights = directory / "policy_weights.npz"
+        if hashlib.sha256(weights.read_bytes()).hexdigest() != manifest["weights_sha256"]:
+            raise ValueError(f"{weights}: SHA-256 differs from the manifest")
+        with np.load(weights, allow_pickle=False) as arrays:
+            if set(arrays.files) != set(manifest["parameter_shapes"]):
+                raise ValueError("Weight names differ from the manifest")
+            self.parameters = {
+                name: torch.from_numpy(np.array(arrays[name], dtype=np.float32)) for name in arrays.files
+            }
+        positions = self.parameters["goal_normalizers.motion._std"][0, 20 * manifest["action_dimension"]:][:30]
+        if not torch.all(positions == 1):
+            raise ValueError("The goal's position block must keep its metric scale")
+        self.torch = torch
+        torch.set_num_threads(threads)
+        self.joint_names = list(manifest["joint_names"])
+        self.action_scale = np.asarray(manifest["action_scale"], dtype=np.float32)
+        self.action_offset = np.asarray(manifest["action_offset"], dtype=np.float32)
+        self.observation_dimension = int(manifest["observation_dimension"])
+        self.layers = len(manifest["hidden_dimensions"])
+        self.eps = float(manifest["normalization_epsilon"])
+        self.layer_norm_eps = float(manifest["layer_norm_epsilon"])
+
+    def _normalize(self, value, prefix):
+        p = self.parameters
+        return (value - p[prefix + "._mean"]) / (p[prefix + "._std"] + self.eps)
+
+    def _mlp(self, value, prefix):
+        functional = self.torch.nn.functional
+        p = self.parameters
+        for index in range(0, 3 * self.layers + 1, 3):
+            value = functional.linear(value, p[f"{prefix}.{index}.weight"], p[f"{prefix}.{index}.bias"])
+            if index == 3 * self.layers:
+                return value
+            value = functional.layer_norm(
+                value,
+                (value.shape[-1],),
+                p[f"{prefix}.{index + 1}.weight"],
+                p[f"{prefix}.{index + 1}.bias"],
+                self.layer_norm_eps,
+            )
+            value = functional.gelu(value, approximate="none")
+        return value
+
+    def __call__(self, goal, history):
+        """The raw action for one ``goal`` (670,) and ``history`` (10, 93), or batches of them."""
+        torch = self.torch
+        with torch.inference_mode():
+            goal = torch.as_tensor(np.asarray(goal, dtype=np.float32))
+            history = torch.as_tensor(np.asarray(history, dtype=np.float32))
+            single = goal.ndim == 1
+            if single:
+                goal, history = goal[None], history[None]
+            if goal.shape[-1] != self.goal_dimension or history.shape[-2:] != (
+                HISTORY_LENGTH,
+                self.observation_dimension,
+            ):
+                raise ValueError("Goal or history shape differs from the policy's")
+            latent = torch.tanh(self._mlp(self._normalize(goal, "goal_normalizers.motion"), "encoders.motion"))
+            observations = self._normalize(history, "obs_normalizer").reshape(history.shape[0], -1)
+            action = self._mlp(torch.cat((latent, observations), dim=-1), "decoder").numpy()
+        return action[0] if single else action
+
+    def joint_target(self, action):
+        return np.asarray(action, dtype=np.float32) * self.action_scale + self.action_offset

@@ -521,12 +521,15 @@ def run_robot(monkeypatch, tmp_path, motion_file):
     def main(argv, **behaviour):
         StubPipeline.behaviour = behaviour
         monkeypatch.setattr(sys, "argv", ["tools/run_robot.py", "-c", "stub_cfg", *argv])
+        before = len(built)
         try:
             module.main()
         finally:
-            assert built[-1].closed == ["recording", "ctrl"]
+            if len(built) > before:
+                assert built[-1].closed == ["recording", "ctrl"]
         return built[-1]
 
+    main.cfg = cfg
     return main
 
 
@@ -577,3 +580,23 @@ def test_run_robot_no_record_and_busy_record_dir(run_robot, tmp_path):
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         module.main()
+
+
+def test_run_robot_refuses_position_policies_without_motion_capture(run_robot, tmp_path):
+    run_robot.cfg.mocap_required = True
+    with pytest.raises(SystemExit, match="motion capture"):
+        run_robot([])
+    run_robot.cfg.mocap_required = False
+    with pytest.raises(SystemExit, match="official SuperMimic configs"):
+        run_robot(["--policy-dir", str(tmp_path)])
+
+    class Policy(types.SimpleNamespace):
+        def model_copy(self, update):
+            return Policy(**{**vars(self), **update})
+
+    run_robot.cfg.policy = Policy(policy_dir=None)
+    with pytest.raises(SystemExit, match="no policy_manifest.json"):
+        run_robot(["--policy-dir", str(tmp_path)])
+    (tmp_path / "policy_manifest.json").write_text("{}")
+    run_robot(["--policy-dir", str(tmp_path), "--no-record"], exit_after=2)
+    assert run_robot.cfg.policy.policy_dir == tmp_path.resolve()
