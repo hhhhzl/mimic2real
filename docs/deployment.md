@@ -1,7 +1,8 @@
 # Deployment
 
 The robot commands are in the [README](../README.md#3-sim2real). This page has the checklist to go
-through first, what was changed to control the robot from macOS, and how the simulated robot works.
+through first, motion capture, what was changed to control the robot from macOS, and how the
+simulated robot works.
 
 ## Before running on the robot
 
@@ -105,6 +106,77 @@ policy = record["policy_ran"] == 1
 frames = record["ref_frame"][policy]                 # replay these reference frames in simulation
 ```
 
+## Motion capture
+
+OptiTrack Motive tracks a rigid body on the G1's pelvis. With `--mocap-body`, `run_robot.py` reads it
+as odometry: the pelvis position and linear velocity, from motion capture fused with the pelvis IMU
+(`mimic2real/mocap/`), go to the environment's `base_pos` and `base_lin_vel` and to the
+[per-tick record](#per-tick-record). The released and Mac checkpoints do not read them. For those
+runs it is a record of where the pelvis went, set against the reference. Policies that need position
+feedback read the same values.
+
+**In Motive.**
+
+1. Markers on a rigid part of the pelvis or torso, not the arms: three or more, not in a line, at
+   distances that all differ, so the orientation is unique.
+2. Stand the robot straight, facing Motive's +x (the red axis of the floor grid). Select the
+   markers, then right-click → Create Rigid Body. The rigid body takes the world axes at that
+   moment, so its +x is the robot's forward. Note its Streaming ID.
+3. Streaming on, Up Axis Z, meters, Rigid Bodies on.
+
+**Check the stream first,** without the robot:
+
+```bash
+.venv-deploy/bin/python tools/watch_mocap.py --body <ID> --server <Motive's address>
+```
+
+Once a second it prints the frame rate, frames Motive skipped, the pelvis position in Motive's
+frame, yaw and speed. Facing +x, the yaw reads about 0. At the end it lists what to check (wrong ID,
+body never tracked, no packets). If the Mac cannot reach Motive's network, copy
+`tools/natnet_relay.py` (standard library only) to a machine that can, run
+`python natnet_relay.py --motive <Motive's address> --to <the Mac's address>:1511` there, and use
+`--relayed` instead of `--server`.
+
+**Run.**
+
+```bash
+.venv-deploy/bin/python tools/run_robot.py -c g1_supermimic_motion_real --net-if en7 --motion walk1_subject1 \
+  --mocap-body <ID> --mocap-server <Motive's address>      # or --mocap-relayed
+```
+
+- At start the program waits up to 5 s for a tracked pose of the rigid body, and stops with what
+  to check if none comes.
+- If no tracked pose arrives for 0.1 s during the run, the base position and velocity keep their
+  last values and the log says so. Shorter gaps are bridged with the IMU. `--mocap-stop-on-loss`
+  damps the robot instead, for policies that use the position.
+- `--mocap-mount X Y Z` is the pelvis origin in the rigid body's frame. With the default 0 the
+  rigid body's origin (the markers' centre in Motive's default) stands in for the pelvis: paths and
+  drift from the start are right, the height is the markers' height, and turning moves the point
+  by the offset. Measure the offset when the absolute pelvis height matters.
+
+**What it gives.**
+
+| where | what |
+|---|---|
+| `base_pos` | the pelvis in the born-place frame: its heading and floor position when the env sets the born place (as for RoboJuDo's other odometry sources), height from Motive's floor |
+| `base_lin_vel` | the pelvis linear velocity in pelvis axes |
+| record `mocap_pos`, `mocap_quat_wxyz` | the pelvis in Motive's frame (after the mount) |
+| record `mocap_time_mono_ns`, `mocap_age_ns`, `mocap_frame` | when the estimate holds, how old its newest capture was, Motive's frame number |
+| record `odom_source` | 6: a tracked pose within 0.1 s; 7: none, value held |
+| manifest `mocap` | the settings, frame and skipped-frame counts, Motive's latency, what to check |
+
+In a simulated walk with 1 mm capture noise at 100 Hz and 6.7 ms latency, the estimate is off by
+1.2 mm in position and 0.030 m/s in velocity (RMS). Without the IMU the velocity error is 0.096 m/s.
+The code is our internal deployment estimator, rewritten to share the control program's
+interpreter: each capture costs about 0.4 ms and each control tick's estimate about 0.3 ms, and the
+500 Hz IMU feed only appends to a queue.
+
+**With the simulated robot.** `tools/check_deploy_on_dds_sim.py --mocap` also makes the simulator
+stand in for Motive (`--natnet-to` of `unitree_dds_sim.py`: the pelvis as a rigid body 10 cm above
+it, 1 mm noise, 6.7 ms latency). It hides the markers for 0.3 s once, and its summary compares the
+recorded estimate with the simulator's truth. Run it with and without `--mocap` and compare the
+frame drops before the first run on the robot.
+
 ## Other motions
 
 `--motion` takes a LAFAN1 clip name or a `.npz` path.
@@ -133,6 +205,7 @@ and configs.
 | `mimic2real/deploy/tick_recorder.py` | the [per-tick record](#per-tick-record); `UnitreeSdkEnv` keeps the LowState message `update()` read, update and step counters and the unclamped target of `step()` for it | the log held events only, so tracking could not be compared with simulation tick by tick |
 | `mimic2real/deploy/g1_supermimic_cfg.py` | `g1_supermimic_motion_real`: released checkpoint, four-mode remote mapping, 100 ms command and state timeouts | real-robot config for the Python env |
 | same | `g1_supermimic_motion_mac`, `g1_supermimic_motion_real_mac`: the same configs with the checkpoint trained on the Mac | |
+| `mimic2real/mocap/`, `unitree_env.py`, `run_robot.py` | [motion capture](#motion-capture) as a fourth odometry source (`odometry_type="MOCAP"`, `--mocap-*`); `tools/watch_mocap.py`, `tools/natnet_relay.py` | RoboJuDo-Plus knows ZED and Unitree's own odometry only |
 
 ## The simulated robot
 

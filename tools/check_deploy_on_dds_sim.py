@@ -15,6 +15,11 @@ confirms the previous step, in the order a deployment uses.
 
 It reports whether the robot stayed up, what the robot received, and log warnings.
 
+With --mocap (robojudo only) the simulator also stands in for OptiTrack Motive (the pelvis
+as a rigid body, 1 mm noise, 6.7 ms latency, the rigid body 10 cm above the pelvis), the
+program reads it with --mocap-relayed, the markers are hidden for 0.3 s once during the
+run, and the summary compares the recorded pelvis estimate with the simulator's truth.
+
 Usage: .venv-deploy/bin/python tools/check_deploy_on_dds_sim.py --stack robojudo [--run 60]
 Logs go to outputs/sim_runs/<stack>-<time>/, and for robojudo the per-tick record to its ticks/.
 """
@@ -31,7 +36,11 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import numpy as np
+
 WORKSPACE = Path(__file__).resolve().parents[1]
+MOCAP_BODY = 1
+MOCAP_OFFSET = np.array([0.0, 0.0, 0.1])  # the simulated rigid body's origin in the pelvis frame
 
 
 @dataclass
@@ -53,7 +62,9 @@ def make_stack(args, out: Path) -> Stack:
             command=[python, "-u", "tools/run_robot.py", "-c", args.config, "--net-if", args.interface,
                      "--record-dir", str(out / "ticks")]
             + (["--motion", str(Path(args.motion).resolve()) if args.motion.endswith(".npz") else args.motion]
-               if args.motion else []),
+               if args.motion else [])
+            + (["--mocap-body", str(MOCAP_BODY), "--mocap-relayed", "--mocap-port", str(args.mocap_port),
+                "--mocap-mount", *map(str, -MOCAP_OFFSET)] if args.mocap else []),
             steps=[
                 ("ready in PASSIVE_DEFAULT", 180, "Y"),
                 ("JOINT_DEFAULT interpolation complete", 10, "X"),
@@ -102,6 +113,57 @@ def wait_for(lines: "queue.Queue[str]", text: str, timeout: float, seen: list[st
     return False
 
 
+def mocap_summary(out: Path, report: dict) -> dict:
+    """The recorded pelvis estimate against the simulator's truth, on every tick that had one."""
+    sys.path.insert(0, str(WORKSPACE))
+    from mimic2real.deploy.tick_recorder import load_record
+    from mimic2real.mocap.rotations import conjugate, rotate
+
+    try:
+        record = load_record(out / "ticks")
+        truth = np.load(out / "truth.npz")
+    except (OSError, ValueError, KeyError) as exc:
+        return {"ok": False, "problem": f"no record or truth: {exc}"}
+    ticks = record  # field name -> one row per tick
+    source = ticks["odom_source"]
+    policy = ticks["policy_ran"] == 1
+    tracked = source == 6
+    if not tracked.any():
+        return {"ok": False, "problem": "no tick had a motion-capture estimate",
+                "odom_source_counts": {int(k): int(n) for k, n in zip(*np.unique(source, return_counts=True))}}
+    # each estimate against the truth at the moment it holds for
+    t = ticks["mocap_time_mono_ns"][tracked] * 1e-9
+    k = np.clip(np.searchsorted(truth["monotonic_s"], t), 0, len(truth["monotonic_s"]) - 1)
+    position_error = np.linalg.norm(ticks["mocap_pos"][tracked] - truth["pelvis_pos"][k], axis=1)
+    true_body_velocity = np.array([rotate(conjugate(q), v) for q, v in
+                                   zip(truth["pelvis_quat_wxyz"][k], truth["pelvis_lin_vel_world"][k], strict=True)])
+    velocity_error = np.linalg.norm(ticks["base_lin_vel"][tracked] - true_body_velocity, axis=1)
+    speed = np.linalg.norm(true_body_velocity, axis=1)
+
+    def stats(values, scale, digits):
+        return {"median": round(float(np.median(values)) * scale, digits),
+                "p95": round(float(np.percentile(values, 95)) * scale, digits)}
+
+    summary = {
+        "ticks": int(len(source)),
+        "ticks_with_estimate": int(tracked.sum()),
+        "ticks_held": int((source == 7).sum()),
+        "policy_ticks": int(policy.sum()),
+        "policy_ticks_with_estimate": int((policy & tracked).sum()),
+        "position_error_mm": stats(position_error, 1e3, 2),
+        "velocity_error_m_s": stats(velocity_error, 1, 4),
+        "true_speed_m_s": stats(speed, 1, 3),
+        "simulated_stream": report.get("natnet"),
+    }
+    # The simulator stamps each frame with its own clock and may send it late on a busy
+    # host, which the estimate cannot see: the gates are loose on purpose.
+    summary["ok"] = bool(summary["position_error_mm"]["p95"] < 10 and summary["velocity_error_m_s"]["p95"] < 0.15
+                         and summary["ticks_with_estimate"] > 0.9 * summary["ticks"])
+    if not summary["ok"]:
+        summary["problem"] = "estimate too far from the truth or missing on too many ticks"
+    return summary
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--stack", choices=("robojudo", "kyrie"), default="robojudo")
@@ -110,13 +172,20 @@ def main():
                         "(default: the config's clip; walk1_subject1 for kyrie)")
     parser.add_argument("--run", type=float, default=60.0, help="seconds of policy control after the band release")
     parser.add_argument("--interface", default="lo0")
+    parser.add_argument("--mocap", action="store_true", help="also run motion capture as odometry (robojudo)")
+    parser.add_argument("--mocap-port", type=int, default=1511, help="UDP port of the simulated Motive stream")
     args = parser.parse_args()
+    if args.mocap and args.stack != "robojudo":
+        parser.error("--mocap applies to --stack robojudo")
     out = WORKSPACE / "outputs/sim_runs" / f"{args.stack}-{time.strftime('%Y%m%d-%H%M%S')}"
     out.mkdir(parents=True, exist_ok=True)
     stack = make_stack(args, out)
     sim = subprocess.Popen(
         [sys.executable, "-u", str(WORKSPACE / "tools/unitree_dds_sim.py"), "--interface", args.interface,
-         "--duration", str(args.run + 400), "--stdin-events", "--report", str(out / "sim_report.json")],
+         "--duration", str(args.run + 400), "--stdin-events", "--report", str(out / "sim_report.json")]
+        + (["--natnet-to", f"127.0.0.1:{args.mocap_port}", "--natnet-body-id", str(MOCAP_BODY),
+            "--natnet-body-offset", *map(str, MOCAP_OFFSET), "--truth", str(out / "truth.npz")]
+           if args.mocap else []),
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
     )
     sim_lines: "queue.Queue[str]" = queue.Queue()
@@ -149,8 +218,14 @@ def main():
             press(action)
         if ok:
             end = time.monotonic() + args.run
+            hide_at = time.monotonic() + min(5.0, args.run / 2) if args.mocap else None
             while time.monotonic() < end and program.poll() is None:
                 wait_for(lines, "\x00", 0.5, seen)
+                if hide_at is not None and time.monotonic() >= hide_at:
+                    press("mocap_off")
+                    time.sleep(0.3)
+                    press("mocap_on")
+                    hide_at = None
             results.append((f"program alive for {args.run:.0f} s of policy control", program.poll() is None))
             seen_before_stop = len(seen)
             press(stack.stop)
@@ -216,6 +291,11 @@ def main():
         "warnings": warnings[:20],
         "logs": str(out),
     }
+    if args.mocap:
+        summary["mocap"] = mocap_summary(out, report)
+        if not summary["mocap"].get("ok", False):
+            warnings.append("motion capture: " + summary["mocap"].get("problem", "check failed"))
+            summary["warnings"] = warnings[:20]
     print(json.dumps(summary, indent=2), flush=True)
     (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     passed = all(ok for _, ok in results) and not fell_under_policy and not warnings

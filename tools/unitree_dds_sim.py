@@ -11,7 +11,10 @@ It stands in for the real robot on the loopback interface, so deployment code
   * answers the motion_switcher service (CheckMode / ReleaseMode), starting in an
     active sport mode that a client has to release;
   * hangs the torso from a gantry rope until it is released: slack while the robot
-    stands, it catches the robot when it sags (e.g. with motors passive).
+    stands, it catches the robot when it sags (e.g. with motors passive);
+  * with --natnet-to, stands in for OptiTrack Motive too: sends the pelvis rigid body as
+    NatNet 4.1 frames over UDP, with capture noise, latency and dropped frames, as
+    tools/natnet_relay.py would forward them (read them with --mocap-relayed).
 
 The robot model is unitree_mujoco's g1 scene_29dof.xml: a different model from the
 training scene, so a run here is also a sim-to-sim check.
@@ -21,7 +24,8 @@ A script replaces the operator, the wireless remote and the gantry:
 Each event is <seconds>:<action>. Actions: a remote button or a combination joined
 with + (R1 L1 start select R2 L2 F1 F2 A B X Y up right down left), held for 0.2 s;
 band_off / band_on; freeze_state, which stops publishing LowState for
---freeze-seconds to exercise the controller's stale-state watchdog.
+--freeze-seconds to exercise the controller's stale-state watchdog; mocap_off / mocap_on,
+which mark the rigid body untracked (markers hidden) and tracked again.
 
 With --stdin-events, actions are also read from standard input, one per line, and
 apply immediately: type them in a terminal like a remote, or drive the simulator from
@@ -33,11 +37,14 @@ event.
 
 Usage (deployment environment):
   .venv-deploy/bin/python tools/unitree_dds_sim.py --duration 30 --events "1:Y 3.5:X 4:band_off"
+      [--natnet-to 127.0.0.1:1511 --natnet-body-id 1]
 """
 
 import argparse
+import collections
 import json
 import queue
+import socket
 import struct
 import sys
 import threading
@@ -61,7 +68,7 @@ DEFAULT_Q = np.array([-0.312, 0, 0, 0.669, -0.363, 0] * 2 + [0, 0, 0]
 
 def check_action(action: str) -> str:
     action = action.strip().lower()
-    if action not in ("band_off", "band_on", "freeze_state", "quit"):
+    if action not in ("band_off", "band_on", "freeze_state", "mocap_off", "mocap_on", "quit"):
         unknown = [b for b in action.split("+") if b not in BUTTON_BIT]
         if unknown:
             raise ValueError(f"unknown remote button(s) {unknown} in {action!r}")
@@ -151,6 +158,64 @@ class MotionSwitcherService:
         return 0, ""
 
 
+class MotiveStandIn:
+    """The pelvis as a Motive rigid body: NatNet 4.1 frames over UDP at ``rate``, each
+    position with Gaussian noise, sent ``latency`` after its capture (whole physics steps),
+    a fraction ``drop`` of the frames not sent at all (their frame numbers are skipped),
+    and the server's description every two seconds."""
+
+    CLOCK_HZ = 10_000_000  # Motive's high-resolution clock, as its description states it
+
+    def __init__(self, args):
+        from mimic2real.mocap import natnet
+
+        self.natnet = natnet
+        host, _, port = args.natnet_to.rpartition(":")
+        self.address = (host or "127.0.0.1", int(port or natnet.DATA_PORT))
+        self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.period = 1.0 / args.natnet_rate
+        self.body_id, self.offset = args.natnet_body_id, np.asarray(args.natnet_body_offset, float)
+        self.noise, self.latency, self.drop = args.natnet_noise, args.natnet_latency, args.natnet_drop
+        self.rng = np.random.default_rng(args.natnet_seed)
+        self.tracked = True
+        self.next_capture = 0.0
+        self.next_info = 0.0
+        self.number = 0
+        self.pending = collections.deque()  # (due, packet)
+        self.stats = {"captured": 0, "sent": 0, "dropped": 0, "untracked": 0}
+
+    def step(self, t, position, quaternion):
+        """Capture when due, then send what is due; ``position``, ``quaternion`` (wxyz): the
+        pelvis in the world at ``t``."""
+        if t >= self.next_info:
+            self.socket.sendto(self.natnet.server_info_packet(self.CLOCK_HZ), self.address)
+            self.next_info = t + 2.0
+        if t >= self.next_capture:
+            self.next_capture += self.period
+            self.number += 1
+            self.stats["captured"] += 1
+            w, x, y, z = quaternion
+            rotation = np.array([
+                [1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)],
+                [2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)],
+                [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)],
+            ])
+            body_position = position + rotation @ self.offset + self.rng.normal(0.0, self.noise, 3)
+            if self.drop and self.rng.random() < self.drop:
+                self.stats["dropped"] += 1
+            else:
+                self.stats["untracked"] += not self.tracked
+                body = self.natnet.Body(self.body_id, body_position, np.asarray(quaternion, float),
+                                        tracked=self.tracked, error=0.0003)
+                exposure = int(round(t * self.CLOCK_HZ))
+                transmit = int(round((t + self.latency) * self.CLOCK_HZ))
+                packet = self.natnet.frame_packet(self.number, [body], exposure=exposure, transmit=transmit)
+                self.pending.append((t + self.latency, packet))
+        while self.pending and self.pending[0][0] <= t + 1e-9:
+            self.socket.sendto(self.pending.popleft()[1], self.address)
+            self.stats["sent"] += 1
+
+
 class G1DdsSim:
     def __init__(self, args):
         from unitree_sdk2py.core.channel import ChannelFactoryInitialize, ChannelPublisher, ChannelSubscriber
@@ -170,6 +235,9 @@ class G1DdsSim:
         self.vadr = m.jnt_dofadr[joints]
         self.effort = m.actuator_ctrlrange[:, 1].copy()
         self.torso = m.body("torso_link").id
+        self.pelvis = m.body("pelvis").id
+        self.motive = MotiveStandIn(args) if args.natnet_to else None
+        self.truth = [] if args.truth else None  # (monotonic s, pelvis qpos[0:7], world linear velocity)
         self.imu_quat = m.sensor_adr[m.sensor("imu_quat").id]
         self.imu_gyro = m.sensor_adr[m.sensor("imu_gyro").id]
         self.imu_acc = m.sensor_adr[m.sensor("imu_acc").id]
@@ -327,6 +395,9 @@ class G1DdsSim:
                     self.band_on = True
                 elif action == "freeze_state":
                     frozen_until = t + args.freeze_seconds
+                elif action in ("mocap_off", "mocap_on"):
+                    if self.motive is not None:
+                        self.motive.tracked = action == "mocap_on"
                 else:
                     mask = sum(1 << BUTTON_BIT[b] for b in action.split("+"))
                     presses.append((t + PRESS_SECONDS, mask))
@@ -340,9 +411,13 @@ class G1DdsSim:
             d.ctrl[:] = self._motor_torque()
             self._band_force()
             mujoco.mj_step(m, d)
+            if self.truth is not None:
+                self.truth.append((time.monotonic(), *d.qpos[:7], *d.qvel[:3]))
 
             if t >= frozen_until:
                 self._publish_state(int(round(t * 1000)), buttons)
+            if self.motive is not None:
+                self.motive.step(t + dt, d.xpos[self.pelvis].copy(), d.xquat[self.pelvis].copy())
 
             if step % int(round(0.02 / dt)) == 0:
                 height = float(d.qpos[2])
@@ -364,6 +439,10 @@ class G1DdsSim:
                 late_at.append((round(time.monotonic() - self.start_time, 2), round(-delay * 1000, 1)))
                 deadline = time.monotonic()
 
+        if self.truth is not None:
+            truth = np.array(self.truth)
+            np.savez(args.truth, monotonic_s=truth[:, 0], pelvis_pos=truth[:, 1:4], pelvis_quat_wxyz=truth[:, 4:8],
+                     pelvis_lin_vel_world=truth[:, 8:11])
         report = self._report(events, event_log, fell_at, heights, tilts, late_steps)
         # (wall time s, lateness ms) of steps > 20 ms late; same clock as the command gaps
         report["sim_late_steps_at"] = late_at[:50]
@@ -406,6 +485,8 @@ class G1DdsSim:
                 "kind_changes": kind_log,
             },
             "motion_switcher_calls": self.switcher.calls if self.switcher else None,
+            "natnet": None if self.motive is None else {
+                "to": f"{self.motive.address[0]}:{self.motive.address[1]}", **self.motive.stats},
             "sim_late_steps": late_steps,
         }
 
@@ -430,6 +511,18 @@ def main():
     parser.add_argument("--stop-on-fall", action="store_true")
     parser.add_argument("--stdin-events", action="store_true", help="also read actions from standard input")
     parser.add_argument("--report", type=Path, help="also write the JSON report here")
+    parser.add_argument("--truth", type=Path, help="write the pelvis pose and velocity of every physics step here "
+                        "(.npz, with time.monotonic(), the clock of the tick record)")
+    motive = parser.add_argument_group("a stand-in for OptiTrack Motive (the pelvis as a rigid body)")
+    motive.add_argument("--natnet-to", help="HOST:PORT to send NatNet frames to (e.g. 127.0.0.1:1511); off if unset")
+    motive.add_argument("--natnet-rate", type=float, default=100.0, help="frames per second")
+    motive.add_argument("--natnet-body-id", type=int, default=1, help="the rigid body's Streaming ID")
+    motive.add_argument("--natnet-body-offset", type=float, nargs=3, default=(0.0, 0.0, 0.0),
+                        metavar=("X", "Y", "Z"), help="the rigid body's origin in the pelvis frame, m")
+    motive.add_argument("--natnet-noise", type=float, default=0.001, help="position noise per axis, m")
+    motive.add_argument("--natnet-latency", type=float, default=0.0067, help="capture to sending, s")
+    motive.add_argument("--natnet-drop", type=float, default=0.0, help="fraction of frames not sent")
+    motive.add_argument("--natnet-seed", type=int, default=0)
     args = parser.parse_args()
 
     sim = G1DdsSim(args)

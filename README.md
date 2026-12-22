@@ -218,6 +218,9 @@ Two sets of configs are ready to use:
 
 `--motion` takes a LAFAN1 clip name or a `.npz` file. `tools/make_hold_clip.py` cuts a clip so the
 robot stops and stands partway; `tools/make_synthetic_clip.py` makes squats and a side-to-side sway.
+With OptiTrack Motive tracking the pelvis, `--mocap-body <ID> --mocap-server <Motive's address>`
+reads and records it every tick; check the stream first with `tools/watch_mocap.py`
+([motion capture](docs/deployment.md#motion-capture)).
 
 ## Results
 
@@ -253,7 +256,7 @@ and every measurement are in [docs/results.md](docs/results.md).
 | document | contents |
 |---|---|
 | [docs/training.md](docs/training.md) | resume, evaluate, memory and time on a Mac, several GPUs, differences from the official SuperMimic |
-| [docs/deployment.md](docs/deployment.md) | robot checklist, macOS changes, the simulated robot |
+| [docs/deployment.md](docs/deployment.md) | robot checklist, motion capture, macOS changes, the simulated robot |
 | [docs/results.md](docs/results.md) | robot log by log, sim-to-real gap, reference measurements |
 | [docs/development.md](docs/development.md) | repository layout, all tools, upstream versions and patches |
 | [docs/plan.md](docs/plan.md) | plan for more policies, trainers and robots |
