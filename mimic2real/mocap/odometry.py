@@ -1,0 +1,269 @@
+"""Motion capture as the robot's odometry: the pelvis position and linear velocity a
+RoboJuDo environment reads, with the interface of RoboJuDo's ``ZedOdometry``.
+
+A thread receives Motive's NatNet stream and feeds the rigid body's tracked poses into a
+``PelvisEstimator``; the robot environment feeds it the pelvis IMU from every low-state
+message (``add_imu``). ``update()``, once per control tick, takes the estimate at that
+moment and gives it in RoboJuDo's conventions:
+
+- ``pos``: the pelvis position in the born-place frame (``set_zero``: the pelvis's heading
+  and floor position at that moment become the x axis and the origin; the height stays
+  measured from Motive's floor), as RoboJuDo's ``TransformAlignment(yaw_only=True,
+  xy_only=True)`` does for the other odometry sources;
+- ``lin_vel``: the pelvis linear velocity in pelvis axes;
+- ``quat``: the pelvis orientation in the born-place frame, x y z w.
+
+``world_position`` and ``world_quaternion`` keep the estimate in Motive's frame, for the
+record. ``is_valid`` is False before the first tracked pose and when none has arrived for
+``timeout`` seconds; in between, frames Motive drops are bridged with the IMU.
+
+This module imports only numpy and the standard library.
+"""
+
+from __future__ import annotations
+
+import logging
+import select
+import threading
+import time
+from dataclasses import dataclass, fields
+
+import numpy as np
+
+from mimic2real.mocap import natnet
+from mimic2real.mocap.pelvis import G1_PELVIS_IMU_OFFSET, PelvisEstimator, PelvisSettings
+from mimic2real.mocap.rotations import IDENTITY, conjugate, multiply, normalize, rotate, yaw
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class MocapSettings:
+    body_id: int  # the G1 rigid body's Streaming ID in Motive
+    server: str | None = None  # Motive's address; None: listen for tools/natnet_relay.py only
+    local_ip: str = "0.0.0.0"  # this host's address on Motive's network
+    multicast: str | None = None  # Motive's multicast group; None: unicast (or relayed)
+    data_port: int = natnet.DATA_PORT
+    command_port: int = natnet.COMMAND_PORT
+    mount_offset: tuple = (0.0, 0.0, 0.0)  # the pelvis origin in the rigid body's frame (m)
+    mount_rotation: tuple = tuple(IDENTITY)  # the pelvis frame in the rigid body's frame (wxyz)
+    imu_offset: tuple = G1_PELVIS_IMU_OFFSET  # the pelvis IMU in the pelvis frame (m)
+    imu_rotation: tuple = tuple(IDENTITY)  # the IMU frame in the pelvis frame (wxyz)
+    position_std: float = 0.001  # m, one motion-capture position
+    timeout: float = 0.1  # s without a tracked pose: not valid
+    stop_on_loss: bool = False  # the environment stops the robot when not valid (for policies that need it)
+    wait: float = 5.0  # s the environment waits for the first tracked pose
+
+    def pelvis_settings(self) -> PelvisSettings:
+        names = {f.name for f in fields(PelvisSettings)}
+        return PelvisSettings(**{k: getattr(self, k) for k in names if hasattr(self, k)})
+
+
+def _yaw_quaternion(q):
+    half = 0.5 * yaw(q)
+    return np.array([np.cos(half), 0.0, 0.0, np.sin(half)])
+
+
+class MocapOdometry:
+    """See the module docstring. ``source``: anything with ``open()``, ``poll(now)`` (frames
+    that arrived, without blocking), ``close()``, and optionally ``sockets()`` to wait on;
+    a ``natnet.NatNetSource`` from ``settings`` by default."""
+
+    def __init__(self, settings: MocapSettings, *, source=None, clock=time.monotonic, start=True):
+        self.settings = settings
+        self.clock = clock
+        self.estimator = PelvisEstimator(settings.pelvis_settings())
+        self.source = source if source is not None else natnet.NatNetSource(
+            settings.local_ip,
+            settings.server,
+            multicast=settings.multicast,
+            data_port=settings.data_port,
+            command_port=settings.command_port,
+        )
+        self.counts = {"frames": 0, "skipped": 0, "untracked": 0, "absent": 0, "errors": 0}
+        self.other_bodies: set[int] = set()
+        self._last_number = None
+        self._latencies: list[float] = []
+        self._zero = None  # (inverse yaw quaternion, floor position) of the born place
+        self._valid = False
+        self._estimate = None
+        self._pos = np.zeros(3)
+        self._lin_vel = np.zeros(3)
+        self._quat = np.array([0.0, 0.0, 0.0, 1.0])
+        self._stop = threading.Event()
+        self._thread = None
+        if start:
+            self.start()
+
+    # Receiving -------------------------------------------------------------
+
+    def start(self):
+        self.source.open()
+        self._thread = threading.Thread(target=self._receive, name="mocap", daemon=True)
+        self._thread.start()
+
+    def _receive(self):
+        sockets = getattr(self.source, "sockets", None)
+        while not self._stop.is_set():
+            try:
+                self.poll()
+            except Exception as exc:  # keep receiving; counted and logged
+                self.counts["errors"] += 1
+                logger.error(f"[MocapOdometry] receiving failed: {type(exc).__name__}: {exc}")
+                time.sleep(0.1)
+            waitable = [s for s in sockets() if s is not None] if sockets else []
+            if waitable:
+                select.select(waitable, [], [], 0.005)
+            else:
+                time.sleep(0.001)
+
+    def poll(self):
+        """Read what has arrived (the receiver thread calls this)."""
+        now = self.clock()
+        for frame in self.source.poll(now):
+            self._take(frame, now)
+
+    def _take(self, frame, received):
+        self.counts["frames"] += 1
+        if self._last_number is not None and frame.number > self._last_number + 1:
+            self.counts["skipped"] += frame.number - self._last_number - 1
+        self._last_number = frame.number
+        body = None
+        for b in frame.bodies:
+            if b.id == self.settings.body_id:
+                body = b
+            else:
+                self.other_bodies.add(b.id)
+        if body is None:
+            self.counts["absent"] += 1
+            return
+        if not body.tracked:
+            self.counts["untracked"] += 1
+            return
+        if len(self._latencies) < 100_000:
+            self._latencies.append(frame.latency)
+        self.estimator.add_capture(received - frame.latency, received, frame.number, body.position, body.quaternion)
+
+    def add_imu(self, stamp, specific_force, gyro):
+        """One pelvis IMU sample (the robot environment's low-state handler calls this, 500
+        times a second: it only stores the sample)."""
+        self.estimator.add_imu(stamp, specific_force, gyro)
+
+    # The control loop ------------------------------------------------------
+
+    def update(self, now=None):
+        now = self.clock() if now is None else now
+        estimate = self.estimator.estimate(now)
+        self._valid = estimate is not None and now - estimate.received <= self.settings.timeout
+        if not self._valid:
+            return
+        self._estimate = estimate
+        q = estimate.quaternion
+        if self._zero is None:
+            position, quaternion = estimate.position, q
+        else:
+            inverse, origin = self._zero
+            position = rotate(inverse, estimate.position - origin)
+            quaternion = normalize(multiply(inverse, q))
+        self._pos = position
+        self._quat = np.array([quaternion[1], quaternion[2], quaternion[3], quaternion[0]])
+        self._lin_vel = rotate(conjugate(q), estimate.linear_velocity)
+
+    def set_zero(self):
+        """Make the current pelvis heading and floor position the born place."""
+        estimate = self.estimator.estimate(self.clock())
+        if estimate is None:
+            logger.error("[MocapOdometry] set_zero: no tracked pose yet; the born place stays Motive's origin")
+            return
+        origin = estimate.position.copy()
+        origin[2] = 0.0
+        self._zero = (conjugate(_yaw_quaternion(estimate.quaternion)), origin)
+        logger.info(f"[MocapOdometry] born place: {np.round(origin[:2], 3)} m, "
+                    f"heading {np.degrees(yaw(estimate.quaternion)):.1f} deg")
+        self.update()
+
+    def wait_for_pose(self, seconds):
+        """True once a tracked pose has arrived, waiting up to ``seconds``."""
+        deadline = self.clock() + seconds
+        while self.clock() < deadline:
+            self.update()
+            if self._valid:
+                return True
+            time.sleep(0.01)
+        return False
+
+    @property
+    def is_valid(self):
+        return self._valid
+
+    @property
+    def pos(self):
+        return self._pos.copy()
+
+    @property
+    def lin_vel(self):
+        return self._lin_vel.copy()
+
+    @property
+    def quat(self):
+        return self._quat.copy()  # xyzw
+
+    @property
+    def world_position(self):
+        """The newest valid estimate in Motive's frame (m), or None."""
+        return None if self._estimate is None else self._estimate.position.copy()
+
+    @property
+    def world_quaternion(self):
+        """The newest valid estimate's orientation in Motive's frame (wxyz), or None."""
+        return None if self._estimate is None else self._estimate.quaternion.copy()
+
+    @property
+    def estimate_time(self):
+        """The time (this host's monotonic clock) the newest valid estimate holds for, or None."""
+        return None if self._estimate is None else self._estimate.time
+
+    @property
+    def capture_age(self):
+        """Seconds from the capture of the pose behind the newest valid estimate to that estimate."""
+        return None if self._estimate is None else self._estimate.time - self._estimate.captured
+
+    @property
+    def frame_number(self):
+        return -1 if self._estimate is None else self._estimate.frame
+
+    def describe(self) -> dict:
+        """Counts and what the source says about itself, for logs and the tick record."""
+        latency = np.array(self._latencies) if self._latencies else np.zeros(0)
+        out = {
+            "body_id": self.settings.body_id,
+            "counts": dict(self.counts),
+            "other_bodies": sorted(self.other_bodies),
+            "latency_ms": None if not latency.size else {
+                "median": round(float(np.median(latency)) * 1e3, 2),
+                "p99": round(float(np.percentile(latency, 99)) * 1e3, 2),
+            },
+        }
+        describe = getattr(self.source, "describe", None)
+        if describe is not None:
+            out["source"] = describe()
+        return out
+
+    def problems(self) -> list[str]:
+        """What an operator should check, in sentences."""
+        out = list(getattr(self.source, "problems", list)())
+        c = self.counts
+        if c["frames"] and c["absent"] == c["frames"]:
+            seen = ", ".join(map(str, sorted(self.other_bodies))) or "none"
+            out.append(f"No rigid body with Streaming ID {self.settings.body_id} in the stream "
+                       f"(rigid bodies in it: {seen}).")
+        elif c["frames"] and c["untracked"] and c["untracked"] + c["absent"] == c["frames"]:
+            out.append(f"Rigid body {self.settings.body_id} is never tracked: are its markers seen?")
+        return out
+
+    def close(self):
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+            self._thread = None
+        self.source.close()

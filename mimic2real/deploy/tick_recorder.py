@@ -22,6 +22,7 @@ robojudo, unitree_sdk2py or torch. ``load_record`` reads a record back as one di
 from __future__ import annotations
 
 import atexit
+import dataclasses
 import datetime
 import hashlib
 import json
@@ -60,6 +61,8 @@ ODOMETRY_SOURCES = {
     3: "ZED: odometry valid this tick",
     4: "ZED: odometry not valid this tick, value kept from an earlier tick",
     5: "simulator state (simulation env without odometry_type)",
+    6: "MOCAP: motion capture and IMU, a tracked pose within the timeout",
+    7: "MOCAP: no tracked pose within the timeout, value kept from an earlier tick",
 }
 
 # name, dtype, shape, unit, source, description. Shape "dof" is (number of env joints,) in
@@ -120,6 +123,17 @@ FIELDS = (
      "base linear velocity the env used; see odom_source"),
     ("odom_source", "int8", (), "code", "env._odometry_type",
      "source of base_pos and base_lin_vel; codes in manifest codes.odom_source"),
+    ("mocap_pos", "float32", (3,), "m", "env.mocap_odometry.world_position",
+     "pelvis position in Motive's frame (motion capture and IMU, before the born-place alignment), "
+     "newest valid estimate"),
+    ("mocap_quat_wxyz", "float32", (4,), "1", "env.mocap_odometry.world_quaternion",
+     "pelvis orientation in Motive's frame, w x y z, newest valid estimate"),
+    ("mocap_time_mono_ns", "int64", (), "ns", "env.mocap_odometry.estimate_time",
+     "monotonic time the newest valid estimate holds for (when env.update() took it)"),
+    ("mocap_age_ns", "int64", (), "ns", "env.mocap_odometry.capture_age",
+     "time from the capture of the newest tracked pose to the estimate (latency plus time since)"),
+    ("mocap_frame", "int64", (), "frame", "env.mocap_odometry.frame_number",
+     "Motive's frame number of the newest tracked pose"),
     ("torso_pos", "float32", (3,), "m", "env._torso_pos",
      "torso position the env derived (forward kinematics)"),
     ("torso_quat_xyzw", "float32", (4,), "1", "env._torso_quat",
@@ -333,12 +347,26 @@ class TickRecorder:
             getters["odom_source"] = lambda: 0 if env._base_pos is None else code
         elif odometry is None and is_sim:
             getters["odom_source"] = lambda: 0 if env._base_pos is None else 5
+        elif odometry == "MOCAP":
+            getters["odom_source"] = lambda: 0 if env._base_pos is None else (
+                6 if env.mocap_odometry.is_valid else 7)
         elif odometry == "NONE":
             getters["odom_source"] = lambda: 0
         else:
             mark(["odom_source"], f"env {type(env).__name__} odometry_type {odometry!r} has no code")
         if "odom_source" in getters:
             mark(["odom_source"], missing(env, "env", "_base_pos"))
+        mocap_fields = ["mocap_pos", "mocap_quat_wxyz", "mocap_time_mono_ns", "mocap_age_ns", "mocap_frame"]
+        if getattr(env, "mocap_odometry", None) is None:
+            mark(mocap_fields, f"env odometry_type {odometry!r} is not 'MOCAP'")
+        else:
+            getters.update({
+                "mocap_pos": lambda: env.mocap_odometry.world_position,
+                "mocap_quat_wxyz": lambda: env.mocap_odometry.world_quaternion,
+                "mocap_time_mono_ns": lambda: _seconds_to_ns(env.mocap_odometry.estimate_time or 0.0),
+                "mocap_age_ns": lambda: _seconds_to_ns(env.mocap_odometry.capture_age or 0.0),
+                "mocap_frame": lambda: env.mocap_odometry.frame_number,
+            })
 
         # The motor command, as _write_command() copies it into LowCmd (motor order).
         cmd_fields = ["cmd_mode", "cmd_q", "cmd_dq", "cmd_kp", "cmd_kd", "cmd_tau"]
@@ -783,6 +811,13 @@ class TickRecorder:
         manifest["command_lock_timeouts"] = self._lock_timeouts
         manifest["extra_chunks_allocated"] = self._extra_chunks
         manifest["recorder_error"] = self._broken
+        odometry = getattr(self._env, "mocap_odometry", None)
+        if odometry is not None:
+            try:
+                manifest["mocap"] = {"settings": dataclasses.asdict(odometry.settings), **odometry.describe(),
+                                     "problems": odometry.problems()}
+            except Exception as exc:  # the record must close
+                manifest["mocap"] = {"error": f"{type(exc).__name__}: {exc}"}
 
     def _write_manifest(self):
         path = self.folder / MANIFEST_NAME
@@ -879,7 +914,7 @@ def _motion_meta(path: Path, policy) -> dict:
             if meta["frames"] is None and "joint_pos" in data.files:
                 meta["frames"] = int(data["joint_pos"].shape[0])
             if "composite" in data.files:
-                # RecoveryMimic's composites: segments (program, phase) and events by reference frame
+                # Composite motions: segments (program, phase) and events by reference frame
                 meta["composite"] = json.loads(str(data["composite"].item()))
     except Exception as exc:
         meta["read_error"] = repr(exc)

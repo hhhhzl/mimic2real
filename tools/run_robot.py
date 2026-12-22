@@ -9,12 +9,15 @@ and differs from the original in these points:
     paused the control loop and the command writer for 20-70 ms;
   * every tick of the main loop is recorded by mimic2real.deploy.tick_recorder into
     outputs/robot_logs/<UTC time>_<config>/ (--record-dir to choose, --no-record to turn off);
+  * --mocap-body takes the pelvis from motion capture (OptiTrack Motive) as odometry, read
+    and recorded every tick (mimic2real.mocap; docs/deployment.md, "Motion capture");
   * RoboJuDo's own recorder and the GR00T options are left out.
 
 Usage:
   .venv-deploy/bin/python tools/run_robot.py -c g1_supermimic_motion_real --net-if en7
       [--motion dance2_subject5 | --motion data/motions/synthetic_sway.npz]
       [--record-dir outputs/robot_logs/<name> | --no-record]
+      [--mocap-body <Streaming ID> (--mocap-server <Motive's address> | --mocap-relayed)]
 """
 
 # Fix OMP performance issue on ARM platforms (Jetson); has to precede the numpy import.
@@ -36,6 +39,7 @@ from robojudo.config.config_manager import ConfigManager
 
 import mimic2real.deploy.g1_supermimic_cfg  # noqa: F401  (registers the configs)
 from mimic2real.deploy.tick_recorder import TickRecorder, check_record_dir, default_record_dir
+from mimic2real.mocap.odometry import MocapSettings
 
 logger = logging.getLogger("robojudo")
 
@@ -57,7 +61,38 @@ def parse_args():
     record.add_argument("--record-dir", type=Path, help="new or empty folder for the per-tick record "
                         "(default: outputs/robot_logs/<UTC time>_<config>/)")
     record.add_argument("--no-record", action="store_true", help="do not record the ticks")
-    return parser.parse_args()
+    mocap = parser.add_argument_group("motion capture (OptiTrack Motive) as odometry")
+    mocap.add_argument("--mocap-body", type=int, help="Streaming ID of the G1's rigid body; turns it on")
+    where = mocap.add_mutually_exclusive_group()
+    where.add_argument("--mocap-server", help="Motive's address (this host is on Motive's network)")
+    where.add_argument("--mocap-relayed", action="store_true",
+                       help="only listen for packets tools/natnet_relay.py forwards to this host")
+    mocap.add_argument("--mocap-multicast", nargs="?", const="239.255.42.99",
+                       help="join Motive's multicast group (default group 239.255.42.99) instead of unicast")
+    mocap.add_argument("--mocap-local-ip", default="0.0.0.0", help="this host's address on Motive's network")
+    mocap.add_argument("--mocap-port", type=int, default=1511, help="data port (and the relay's target port)")
+    mocap.add_argument("--mocap-mount", type=float, nargs=3, metavar=("X", "Y", "Z"), default=(0.0, 0.0, 0.0),
+                       help="the pelvis origin in the rigid body's frame, m (rigid body built facing +x)")
+    mocap.add_argument("--mocap-stop-on-loss", action="store_true",
+                       help="damp the robot when no tracked pose arrives for 0.1 s (for policies that use it)")
+    args = parser.parse_args()
+    if args.mocap_body is None and (args.mocap_server or args.mocap_relayed):
+        parser.error("--mocap-server / --mocap-relayed need --mocap-body")
+    if args.mocap_body is not None and not (args.mocap_server or args.mocap_relayed):
+        parser.error("--mocap-body needs --mocap-server <Motive's address> or --mocap-relayed")
+    return args
+
+
+def mocap_settings(args) -> MocapSettings:
+    return MocapSettings(
+        body_id=args.mocap_body,
+        server=args.mocap_server,
+        local_ip=args.mocap_local_ip,
+        multicast=args.mocap_multicast,
+        data_port=args.mocap_port,
+        mount_offset=tuple(args.mocap_mount),
+        stop_on_loss=args.mocap_stop_on_loss,
+    )
 
 
 def load_config(args):
@@ -77,6 +112,14 @@ def load_config(args):
             raise SystemExit(f"motion clip not found: {motion}")
         cfg.policy = cfg.policy.model_copy(update={"motion_file": motion.resolve()})
         logger.info(f"Using motion: {cfg.policy.motion_file}")
+    if args.mocap_body is not None:
+        from mimic2real.deploy.g1_supermimic_cfg import G1MocapRealEnvCfg
+
+        if not isinstance(cfg.env, G1MocapRealEnvCfg):
+            raise SystemExit(f"--mocap-body applies to the real-robot configs in mimic2real.deploy; "
+                             f"{args.config} has {type(cfg.env).__name__}")
+        cfg.env = cfg.env.model_copy(update={"odometry_type": "MOCAP", "mocap": mocap_settings(args)})
+        logger.info(f"Odometry: motion capture, rigid body {args.mocap_body}")
     return cfg
 
 

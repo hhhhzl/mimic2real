@@ -2,7 +2,8 @@
 
 Adapted from RoboJuDo-Plus ``robojudo/environment/unitree_env.py`` (commit bc8652a,
 CC BY 4.0, Copyright (c) 2025 HansZ8) and changed to follow its ``UnitreeCppEnv``:
-writer thread, command modes, joint-limit clamp, watchdogs and state checks.
+writer thread, command modes, joint-limit clamp, watchdogs and state checks, and with
+motion capture as a fourth odometry source (``odometry_type="MOCAP"``, ``mimic2real.mocap``).
 """
 
 import logging
@@ -92,6 +93,9 @@ class UnitreeSdkEnv(Environment):
         self._update_count = 0  # update() calls that completed
         self._step_count = 0  # step() calls
         self._last_pd_target = None  # target of the latest step(), before the joint-limit clamp
+        # Motion capture (odometry_type "MOCAP"); fed with the pelvis IMU by the low-state handler.
+        self.mocap_odometry = None
+        self._mocap_was_valid = None
         super().__init__(cfg_env=cfg_env, device=device)
 
         self.RemoteControllerHandler = None
@@ -149,6 +153,8 @@ class UnitreeSdkEnv(Environment):
             self.sport_state = unitree_go_msg_dds__SportModeState_()
             self.sport_state_subscriber = ChannelSubscriber(self.cfg_env.unitree.sport_state_topic, SportModeState)
             self.sport_state_subscriber.Init(self.SportStateHandler, 10)
+        elif self._odometry_type == "MOCAP":
+            self._start_mocap()
 
         # Hand setup
         self.hand_type = self.cfg_env.unitree.hand_type
@@ -250,6 +256,48 @@ class UnitreeSdkEnv(Environment):
 
         if self._odometry_type == "ZED":
             self.zed_odometry.set_zreo()
+        elif self._odometry_type == "MOCAP":
+            self.mocap_odometry.set_zero()
+
+    def _start_mocap(self):
+        """Motion capture as odometry: start the receiver, then wait for the rigid body."""
+        from mimic2real.mocap.odometry import MocapOdometry
+
+        settings = getattr(self.cfg_env, "mocap", None)
+        if settings is None:
+            raise ValueError("odometry_type 'MOCAP' needs cfg_env.mocap (mimic2real.mocap.odometry.MocapSettings)")
+        if self.robot != "g1":
+            raise ValueError("odometry_type 'MOCAP' uses the pelvis IMU of the G1; robot is " + self.robot)
+        odometry = MocapOdometry(settings)
+        self.mocap_odometry = odometry  # the low-state handler feeds it from here on
+        if not odometry.wait_for_pose(settings.wait):
+            problems = odometry.problems() or ["no tracked pose arrived"]
+            odometry.close()
+            self.mocap_odometry = None
+            raise RuntimeError(
+                f"[UnitreeSdkEnv] motion capture: no tracked pose of rigid body {settings.body_id} within "
+                f"{settings.wait:.0f} s. " + " ".join(problems)
+            )
+        logger.info(f"[UnitreeSdkEnv] motion capture: rigid body {settings.body_id} tracked, "
+                    f"pelvis at {odometry.world_position.round(3)} m in Motive's frame")
+
+    def _update_mocap(self):
+        odometry = self.mocap_odometry
+        odometry.update()
+        valid = odometry.is_valid
+        if valid:
+            self._base_pos = odometry.pos
+            self._base_lin_vel = odometry.lin_vel
+        if valid != self._mocap_was_valid:
+            if valid:
+                logger.info("[UnitreeSdkEnv] motion capture: tracking")
+            else:
+                logger.warning(f"[UnitreeSdkEnv] motion capture: no tracked pose for {odometry.settings.timeout} s; "
+                               "base position and velocity held")
+            self._mocap_was_valid = valid
+        if not valid and odometry.settings.stop_on_loss and self.enabled:
+            self.command_damping(self.cfg_env.unitree.shutdown_damping)
+            raise RuntimeError("UnitreeSdkEnv lost motion capture (stop_on_loss); damping commands were sent")
 
     # -- state ------------------------------------------------------------------
     def SportStateHandler(self, msg: SportModeState):
@@ -268,6 +316,9 @@ class UnitreeSdkEnv(Environment):
         self._last_state_time = time.monotonic()
         if self._msg_type == "hg":
             self.mode_machine_ = msg.mode_machine
+        if self.mocap_odometry is not None:
+            imu = msg.imu_state
+            self.mocap_odometry.add_imu(self._last_state_time, imu.accelerometer, imu.gyroscope)
 
     def state_is_fresh(self, timeout: float) -> bool:
         if timeout == 0.0:
@@ -353,6 +404,9 @@ class UnitreeSdkEnv(Environment):
             # would corrupt the velocity whenever the robot has a nonzero yaw.
             self._base_lin_vel = np.array(self.sport_state.velocity, dtype=np.float32)
             self._base_pos = self.base_align.align_pos(base_pos) if self.born_place_align else base_pos
+        elif self._odometry_type == "MOCAP":
+            # aligned to the born place in mocap_odometry, like ZED
+            self._update_mocap()
 
         # FK
         if self.update_with_fk:

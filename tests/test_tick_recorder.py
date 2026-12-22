@@ -17,6 +17,7 @@ from mimic2real.deploy.tick_recorder import FIELD_NAMES, TickRecorder, load_reco
 from mimic2real.upstream import WORKSPACE
 
 REAL_SLEEP = time.sleep
+MOCAP_FIELDS = ("mocap_pos", "mocap_quat_wxyz", "mocap_time_mono_ns", "mocap_age_ns", "mocap_frame")
 N_DOF, N_MOTOR = 6, 8
 DOF_IDX = np.array([7, 0, 3, 2, 5, 1])  # logical joint j sits in motor slot DOF_IDX[j]
 POLICY_JOINTS = [f"j{j}" for j in (5, 4, 3, 2, 1, 0)]  # policy order differs from the env's
@@ -238,7 +239,8 @@ def test_every_field_is_recorded_each_tick(tmp_path, motion_file):
     manifest = record.manifest
 
     assert record.n_ticks == 8 and set(record) == set(FIELD_NAMES)
-    assert manifest["absent_fields"] == {}
+    assert set(manifest["absent_fields"]) == set(MOCAP_FIELDS)  # odometry DUMMY: no motion capture
+    assert "mocap" not in manifest
     assert manifest["joint_names"] == pipeline.env.joint_names
     assert manifest["policy"]["joint_names"] == POLICY_JOINTS
     assert manifest["motion"]["fps"] == 50.0 and manifest["motion"]["frames"] == 40
@@ -298,6 +300,66 @@ def test_a_composite_motion_names_its_segments_in_the_manifest(tmp_path):
     assert manifest["motion"]["composite"] == composite
 
 
+class FakeMocapOdometry:
+    """What the recorder reads of mimic2real.mocap.odometry.MocapOdometry."""
+
+    def __init__(self):
+        from mimic2real.mocap.odometry import MocapSettings
+
+        self.settings = MocapSettings(body_id=3)
+        self.is_valid = False
+        self.world_position = self.world_quaternion = self.capture_age = self.estimate_time = None
+        self.frame_number = -1
+
+    def track(self, n):
+        self.is_valid = n % 4 != 0  # every fourth tick without a tracked pose
+        if self.is_valid:
+            self.world_position = np.array([0.01 * n, 0.0, 0.78])
+            self.world_quaternion = np.array([1.0, 0.0, 0.0, 0.0])
+            self.capture_age = 0.008
+            self.estimate_time = 100.0 + n
+            self.frame_number = 2 * n
+
+    def describe(self):
+        return {"body_id": 3, "counts": {"frames": 10}}
+
+    def problems(self):
+        return []
+
+
+def test_motion_capture_is_recorded_with_its_source_code(tmp_path, motion_file):
+    pipeline = FakePipeline(motion_file)
+    env = pipeline.env
+    env._odometry_type = "MOCAP"
+    env.mocap_odometry = FakeMocapOdometry()
+    states = []
+
+    def track(p):
+        n = p.env.n + 1
+        p.env.mocap_odometry.track(n)
+        states.append(n)
+
+    recorder = TickRecorder(pipeline, tmp_path / "rec", config_name="fake_cfg")
+    run_ticks(recorder, pipeline, 8, before_step=track)
+    recorder.close("test")
+    record = load_record(tmp_path / "rec")
+    manifest = record.manifest
+    assert manifest["absent_fields"] == {}
+    assert manifest["mocap"]["settings"]["body_id"] == 3 and manifest["mocap"]["counts"] == {"frames": 10}
+    assert manifest["codes"]["odom_source"]["6"].startswith("MOCAP")
+    valid = np.array([n % 4 != 0 for n in states])
+    np.testing.assert_array_equal(record["odom_source"], np.where(valid, 6, 7))
+    last = [max(m for m in states[: t + 1] if m % 4 != 0) if any(m % 4 for m in states[: t + 1]) else None
+            for t in range(len(states))]
+    for t, n in enumerate(last):
+        if n is None:
+            assert np.isnan(record["mocap_pos"][t]).all() and record["mocap_frame"][t] == -1
+        else:
+            np.testing.assert_allclose(record["mocap_pos"][t], [0.01 * n, 0.0, 0.78], rtol=1e-6)
+            assert record["mocap_frame"][t] == 2 * n and record["mocap_age_ns"][t] == 8_000_000
+            assert record["mocap_time_mono_ns"][t] == (100 + n) * 1_000_000_000
+
+
 def test_chunks_roll_over_in_the_writer_thread(tmp_path, motion_file, monkeypatch):
     pipeline = FakePipeline(motion_file)
     recorder = TickRecorder(pipeline, tmp_path / "rec", config_name="fake_cfg", chunk_ticks=4, pool_chunks=2)
@@ -350,7 +412,7 @@ def test_absent_sources_give_fill_values_and_are_listed(tmp_path, motion_file):
 
     expected = {"tau_est", "imu_quat_wxyz", "imu_gyro", "imu_acc", "imu_rpy", "low_state_tick", "cmd_mode",
                 "cmd_q", "cmd_dq", "cmd_kp", "cmd_kd", "cmd_tau", "odom_source", "state_updated",
-                "pipeline_mode", "policy_ran", "action_raw", "ref_frame"}
+                "pipeline_mode", "policy_ran", "action_raw", "ref_frame", *MOCAP_FIELDS}
     assert set(absent) == expected
     assert "_update_low_state" in absent["tau_est"] and "_command_mode" in absent["cmd_q"]
     assert record.n_ticks == 3

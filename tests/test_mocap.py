@@ -1,0 +1,302 @@
+"""Motion capture as odometry (mimic2real.mocap): NatNet frames round-trip and arrive over UDP,
+the pelvis estimate follows a moving pelvis through capture noise and latency, and the
+odometry gives it in RoboJuDo's conventions (born-place frame, velocity in pelvis axes)."""
+
+import socket
+import subprocess
+import sys
+import time
+
+import numpy as np
+import pytest
+
+from mimic2real.mocap import natnet
+from mimic2real.mocap.odometry import MocapOdometry, MocapSettings
+from mimic2real.mocap.pelvis import PelvisEstimator, PelvisSettings
+from mimic2real.mocap.rotations import conjugate, from_rotation_vector, multiply, normalize, rotate, yaw
+from mimic2real.upstream import WORKSPACE
+
+GRAVITY = np.array([0.0, 0.0, -9.81])
+
+
+def yaw_quaternion(angle):
+    return np.array([np.cos(angle / 2), 0.0, 0.0, np.sin(angle / 2)])
+
+
+def test_imports_without_robojudo_sdk_or_torch():
+    code = ("import sys; import mimic2real.mocap.odometry; "
+            "print(sorted({'torch', 'robojudo', 'unitree_sdk2py', 'scipy'} & set(sys.modules)))")
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=WORKSPACE,
+                            check=True)
+    assert result.stdout.strip() == "[]"
+
+
+# -- NatNet --------------------------------------------------------------------------
+def test_a_frame_round_trips_with_its_latency():
+    q = normalize([0.9, 0.1, -0.2, 0.3])
+    bodies = [natnet.Body(5, np.array([1.0, 2.0, 0.8]), q, tracked=True, error=0.0004),
+              natnet.Body(7, np.zeros(3), np.array([1.0, 0, 0, 0]), tracked=False)]
+    packet = natnet.frame_packet(42, bodies, markers=[(3.0, 0.0, 1.5)], exposure=1000, transmit=68000)
+    frame = natnet.parse(packet, frequency=10_000_000)
+    assert frame.number == 42
+    first, second = frame.bodies
+    assert first.id == 5 and first.tracked and not second.tracked
+    np.testing.assert_allclose(first.position, [1.0, 2.0, 0.8], atol=1e-6)
+    np.testing.assert_allclose(first.quaternion, q, atol=1e-6)  # sent xyzw, kept wxyz
+    np.testing.assert_allclose(frame.markers, [[3.0, 0.0, 1.5]], atol=1e-6)
+    assert frame.latency == pytest.approx(0.0067)
+    assert natnet.parse(packet).latency == 0.0  # clock unknown until the server describes itself
+
+    info = natnet.parse_server_info(natnet.server_info_packet(10_000_000))
+    assert info.frequency == 10_000_000 and info.supported and not info.multicast
+    assert natnet.parse_server_info(packet) is None and natnet.parse(natnet.server_info_packet(1)) is None
+
+
+def test_a_relayed_stream_arrives_over_udp():
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    source = natnet.NatNetSource("127.0.0.1", multicast=None, data_port=port)
+    source.open()
+    try:
+        assert source.relayed
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+            sender.sendto(natnet.server_info_packet(1_000_000), ("127.0.0.1", port))
+            for n in (1, 2, 4):
+                body = natnet.Body(3, np.array([0.1 * n, 0.0, 0.8]), np.array([1.0, 0, 0, 0]))
+                sender.sendto(natnet.frame_packet(n, [body], exposure=0, transmit=5000), ("127.0.0.1", port))
+        frames = []
+        deadline = time.monotonic() + 2.0
+        while len(frames) < 3 and time.monotonic() < deadline:
+            frames += source.poll(time.monotonic())
+            time.sleep(0.01)
+    finally:
+        source.close()
+    assert [f.number for f in frames] == [1, 2, 4]
+    assert source.info.frequency == 1_000_000
+    assert frames[-1].latency == pytest.approx(0.005)
+
+
+# -- the pelvis estimate -------------------------------------------------------------
+class SwayingPelvis:
+    """A pelvis walking forward at 0.5 m/s, swaying sideways and bobbing, turning slowly."""
+
+    def position(self, t):
+        return np.array([0.5 * t, 0.05 * np.sin(2 * np.pi * t), 0.78 + 0.02 * np.sin(4 * np.pi * t)])
+
+    def velocity(self, t):
+        return np.array([0.5, 0.1 * np.pi * np.cos(2 * np.pi * t), 0.08 * np.pi * np.cos(4 * np.pi * t)])
+
+    def acceleration(self, t):
+        return np.array([0.0, -0.2 * np.pi**2 * np.sin(2 * np.pi * t), -0.32 * np.pi**2 * np.sin(4 * np.pi * t)])
+
+    def quaternion(self, t):
+        return yaw_quaternion(0.2 * t)
+
+    def omega(self, t):
+        return np.array([0.0, 0.0, 0.2])  # world axes
+
+
+def imu_sample(pelvis, t, offset, rotation):
+    """What an IMU at ``offset`` (pelvis frame), turned by ``rotation``, reads at ``t``."""
+    q = pelvis.quaternion(t)
+    omega = pelvis.omega(t)
+    lever = rotate(q, offset)
+    acceleration = pelvis.acceleration(t) + np.cross(omega, np.cross(omega, lever))
+    force_pelvis = rotate(conjugate(q), acceleration - GRAVITY)
+    gyro_pelvis = rotate(conjugate(q), omega)
+    return rotate(conjugate(rotation), force_pelvis), rotate(conjugate(rotation), gyro_pelvis)
+
+
+def run_estimator(settings, *, with_imu=True, mount_offset=(0.0, 0.0, 0.0), seconds=4.0, latency=0.0067,
+                  noise=0.001, seed=0):
+    pelvis = SwayingPelvis()
+    estimator = PelvisEstimator(settings)
+    rng = np.random.default_rng(seed)
+    imu_rotation = np.asarray(settings.imu_rotation)
+    position_errors, velocity_errors = [], []
+    frame = 0
+    for step in range(int(seconds * 500)):
+        t = step / 500
+        if with_imu:
+            force, gyro = imu_sample(pelvis, t, np.asarray(settings.imu_offset), imu_rotation)
+            estimator.add_imu(t, force, gyro)
+        if step % 5 == 0 and t >= latency:  # 100 Hz capture, arriving ``latency`` later
+            captured = t - latency
+            q = pelvis.quaternion(captured)
+            body_position = pelvis.position(captured) - rotate(q, mount_offset) + rng.normal(0, noise, 3)
+            frame += 1
+            estimator.add_capture(captured, t, frame, body_position, q)
+        if step % 10 == 0 and t > 1.0:  # 50 Hz control ticks, after a second to settle
+            estimate = estimator.estimate(t)
+            position_errors.append(np.linalg.norm(estimate.position - pelvis.position(t)))
+            velocity_errors.append(np.linalg.norm(estimate.linear_velocity - pelvis.velocity(t)))
+    return np.sqrt(np.mean(np.square(position_errors))), np.sqrt(np.mean(np.square(velocity_errors)))
+
+
+def test_the_estimate_follows_a_walking_pelvis_through_noise_and_latency():
+    rotation = tuple(normalize(from_rotation_vector([0.0, 0.0, np.pi / 2])))  # IMU turned on its mount
+    settings = PelvisSettings(imu_rotation=rotation)
+    position, velocity = run_estimator(settings)
+    assert position < 0.003 and velocity < 0.05
+    # without the IMU, the velocity is several times worse: the IMU is what makes it usable
+    _, velocity_without = run_estimator(settings, with_imu=False)
+    assert velocity_without > 2 * velocity
+
+
+def test_the_mount_carries_the_rigid_body_to_the_pelvis():
+    mount = (0.0, -0.05, -0.12)  # the pelvis origin in the rigid body's frame
+    position, _ = run_estimator(PelvisSettings(mount_offset=mount), mount_offset=mount)
+    assert position < 0.003
+    position_unmounted, _ = run_estimator(PelvisSettings(), mount_offset=mount)
+    assert position_unmounted > 0.1
+
+
+def test_no_estimate_before_the_first_capture():
+    estimator = PelvisEstimator()
+    estimator.add_imu(0.0, [0.0, 0.0, 9.81], [0.0, 0.0, 0.0])
+    assert estimator.estimate(0.1) is None
+
+
+# -- the odometry --------------------------------------------------------------------
+class FakeSource:
+    def __init__(self):
+        self.frames, self.opened, self.closed = [], False, False
+
+    def open(self):
+        self.opened = True
+
+    def poll(self, now):
+        frames, self.frames = self.frames, []
+        return frames
+
+    def close(self):
+        self.closed = True
+
+
+class Clock:
+    def __init__(self):
+        self.t = 100.0
+
+    def __call__(self):
+        return self.t
+
+
+def feed(odometry, source, clock, *, position, quaternion, velocity, seconds, body_id=4, tracked=True):
+    """Captures at 100 Hz of a pelvis moving at ``velocity`` (world), IMU at 500 Hz, no noise."""
+    frame = getattr(feed, "frame", 0)
+    for step in range(int(seconds * 500)):
+        clock.t += 0.002
+        force = rotate(conjugate(quaternion), -GRAVITY)
+        odometry.add_imu(clock.t, force, np.zeros(3))
+        if step % 5 == 0:
+            frame += 1
+            source.frames.append(natnet.Frame(frame, [natnet.Body(body_id, position.copy(), quaternion,
+                                                                  tracked=tracked)]))
+            odometry.poll()
+        position = position + 0.002 * velocity
+    feed.frame = frame
+    return position
+
+
+def test_odometry_gives_the_born_place_frame_and_pelvis_axes():
+    source, clock = FakeSource(), Clock()
+    settings = MocapSettings(body_id=4, imu_offset=(0.0, 0.0, 0.0))
+    odometry = MocapOdometry(settings, source=source, clock=clock, start=False)
+    heading = np.pi / 2  # the robot faces Motive's +y
+    q = yaw_quaternion(heading)
+    velocity = np.array([0.0, 0.4, 0.0])  # walking forward
+    position = feed(odometry, source, clock, position=np.array([2.0, 1.0, 0.78]), quaternion=q,
+                    velocity=np.zeros(3), seconds=0.5)
+    odometry.update()
+    assert odometry.is_valid
+    np.testing.assert_allclose(odometry.world_position, [2.0, 1.0, 0.78], atol=1e-3)
+    odometry.set_zero()
+    np.testing.assert_allclose(odometry.pos, [0.0, 0.0, 0.78], atol=1e-3)  # height kept from the floor
+    np.testing.assert_allclose(odometry.quat, [0, 0, 0, 1], atol=1e-6)  # xyzw, heading removed
+
+    feed(odometry, source, clock, position=position, quaternion=q, velocity=velocity, seconds=1.0)
+    odometry.update()
+    # 1 s forward at 0.4 m/s: +x in the born-place frame; velocity along the pelvis's own x
+    assert odometry.pos[0] == pytest.approx(0.4, abs=0.02) and abs(odometry.pos[1]) < 0.01
+    np.testing.assert_allclose(odometry.lin_vel, [0.4, 0.0, 0.0], atol=0.02)
+    assert odometry.frame_number == feed.frame
+    assert 0.0 <= odometry.capture_age < 0.011
+    assert yaw(odometry.world_quaternion) == pytest.approx(heading)
+    assert odometry.counts["frames"] == 150 and odometry.counts["skipped"] == 0
+
+
+def test_odometry_lapses_after_the_timeout_and_holds_the_last_value():
+    source, clock = FakeSource(), Clock()
+    odometry = MocapOdometry(MocapSettings(body_id=4, timeout=0.1), source=source, clock=clock, start=False)
+    q = np.array([1.0, 0, 0, 0])
+    feed(odometry, source, clock, position=np.array([0.0, 0.0, 0.78]), quaternion=q, velocity=np.zeros(3),
+         seconds=0.2)
+    odometry.update()
+    held = odometry.pos
+    assert odometry.is_valid
+    clock.t += 0.05
+    odometry.update()
+    assert odometry.is_valid  # a short gap is bridged
+    clock.t += 0.1
+    odometry.update()
+    assert not odometry.is_valid
+    np.testing.assert_allclose(odometry.pos, held, atol=1e-3)
+    # untracked frames do not count as poses
+    feed(odometry, source, clock, position=np.array([0.0, 0.0, 0.78]), quaternion=q, velocity=np.zeros(3),
+         seconds=0.2, tracked=False)
+    odometry.update()
+    assert not odometry.is_valid and odometry.counts["untracked"] == 20
+
+
+def test_odometry_names_a_missing_rigid_body_and_counts_skipped_frames():
+    source, clock = FakeSource(), Clock()
+    odometry = MocapOdometry(MocapSettings(body_id=4), source=source, clock=clock, start=False)
+    body = natnet.Body(9, np.zeros(3), np.array([1.0, 0, 0, 0]))
+    source.frames = [natnet.Frame(n, [body]) for n in (10, 11, 14)]
+    odometry.poll()
+    assert odometry.counts["skipped"] == 2 and odometry.counts["absent"] == 3
+    assert any("Streaming ID 4" in p and "9" in p for p in odometry.problems())
+    assert not odometry.wait_for_pose(0.0)
+
+
+def test_odometry_receives_from_its_thread_and_closes():
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    odometry = MocapOdometry(MocapSettings(body_id=2, local_ip="127.0.0.1", data_port=port))
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+            for n in range(1, 6):
+                body = natnet.Body(2, np.array([0.3, -0.2, 0.79]), np.array([1.0, 0, 0, 0]))
+                sender.sendto(natnet.frame_packet(n, [body]), ("127.0.0.1", port))
+                time.sleep(0.01)
+        assert odometry.wait_for_pose(2.0)
+        np.testing.assert_allclose(odometry.world_position, [0.3, -0.2, 0.79], atol=1e-3)
+    finally:
+        odometry.close()
+    assert odometry.counts["frames"] == 5
+
+
+def test_born_place_alignment_matches_robojudo():
+    """The same frame RoboJuDo's TransformAlignment(yaw_only=True, xy_only=True) gives."""
+    scipy_rotation = pytest.importorskip("scipy.spatial.transform").Rotation
+    source, clock = FakeSource(), Clock()
+    odometry = MocapOdometry(MocapSettings(body_id=4, imu_offset=(0.0, 0.0, 0.0)), source=source, clock=clock,
+                             start=False)
+    born = normalize(multiply(yaw_quaternion(0.7), from_rotation_vector([0.05, -0.03, 0.0])))
+    feed(odometry, source, clock, position=np.array([1.5, -0.5, 0.8]), quaternion=born, velocity=np.zeros(3),
+         seconds=0.3)
+    odometry.set_zero()
+    later = normalize(multiply(yaw_quaternion(1.1), from_rotation_vector([0.0, 0.08, 0.0])))
+    feed(odometry, source, clock, position=np.array([2.0, 0.3, 0.75]), quaternion=later, velocity=np.zeros(3),
+         seconds=0.6)
+    odometry.update()
+
+    euler = scipy_rotation.from_quat(born[[1, 2, 3, 0]]).as_euler("xyz")
+    euler[:2] = 0.0
+    base = scipy_rotation.from_euler("xyz", euler)
+    expected_pos = base.inv().apply(np.array([2.0, 0.3, 0.75]) - np.array([1.5, -0.5, 0.0]))
+    expected_quat = (base.inv() * scipy_rotation.from_quat(later[[1, 2, 3, 0]])).as_quat()
+    np.testing.assert_allclose(odometry.pos, expected_pos, atol=2e-3)
+    np.testing.assert_allclose(np.abs(odometry.quat @ expected_quat), 1.0, atol=1e-5)
