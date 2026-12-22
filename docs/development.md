@@ -46,6 +46,11 @@ out of date. The other checkouts stay unmodified.
 
 - Do not use `git submodule update --recursive`: it would also clone RoboJuDo-Plus's C++ packages,
   which are not used here.
+- `.gitmodules` sets `update = none` for the five robot checkouts (RoboJuDo-Plus, supermimic_deploy,
+  unitree_sdk2_python, unitree_mujoco, cyclonedds). A plain `git submodule update --init`, and a
+  recursive clone of a repository that has mimic2real as its own submodule, then take only
+  supermimic_mjlab, the part a training machine needs. `--checkout` overrides it, as the install
+  command in the README does.
 - unitree_mujoco has both `terrain.STL` and `terrain.stl`, and a default macOS disk can hold just
   one of them. The `--skip-worktree` line of the setup keeps git from reporting the other as
   changed.

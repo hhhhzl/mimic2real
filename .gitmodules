@@ -7,20 +7,25 @@
 	path = third_party/RoboJuDo-Plus
 	url = https://github.com/chifongip/RoboJuDo-Plus.git
 	branch = supermimic
+	update = none
 [submodule "third_party/supermimic_deploy"]
 	path = third_party/supermimic_deploy
 	url = https://github.com/KyrieYoung926/supermimic_deploy.git
 	branch = main
+	update = none
 [submodule "third_party/unitree_sdk2_python"]
 	path = third_party/unitree_sdk2_python
 	url = https://github.com/unitreerobotics/unitree_sdk2_python.git
 	branch = master
 	ignore = dirty
+	update = none
 [submodule "third_party/unitree_mujoco"]
 	path = third_party/unitree_mujoco
 	url = https://github.com/unitreerobotics/unitree_mujoco.git
 	branch = main
+	update = none
 [submodule "third_party/cyclonedds"]
 	path = third_party/cyclonedds
 	url = https://github.com/eclipse-cyclonedds/cyclonedds.git
 	shallow = true
+	update = none

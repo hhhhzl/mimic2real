@@ -24,7 +24,7 @@ For NVIDIA training, see [Train on an NVIDIA GPU](#on-an-nvidia-gpu).
 **Upstream code**
 
 ```bash
-git submodule update --init        # not --recursive
+git submodule update --init --checkout   # not --recursive; --checkout also takes the robot checkouts
 git -C third_party/supermimic_mjlab switch -c mac
 git -C third_party/supermimic_mjlab apply ../../patches/supermimic_mjlab-mac.patch
 git -C third_party/unitree_mujoco update-index --skip-worktree unitree_robots/go2w/assets/terrain.STL

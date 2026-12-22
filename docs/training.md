@@ -112,6 +112,12 @@ run stops.
 - after a short training run and a resume, both processes hold identical networks, optimizer
   states and statistics, and different replay data.
 
+The functions live in `mimic2real/distributed.py` (`tests/test_distributed.py` checks them on
+their own with two gloo processes); the patched trainer's `src/tasks/supermimic/distributed.py`
+re-exports them, so another trainer can use the same code. `narrow_to_local_gpu()` makes each
+process see only its own GPU, as cuda:0, which avoids MuJoCo Warp placing work on the first
+visible GPU; the patched trainer does not call it yet.
+
 NVIDIA GPUs use NCCL instead, and that path has not been run yet. On the first run, check with
 `nvidia-smi` that each process sits on its own GPU. On a Mac, `torchrun --standalone` can hang while
 it resolves the computer's `.local` name; pass `--master-addr 127.0.0.1` instead.
