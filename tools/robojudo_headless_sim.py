@@ -52,6 +52,11 @@ def _cos_tilt(quat_wxyz) -> float:
     return float(1 - 2 * (quat_wxyz[1] ** 2 + quat_wxyz[2] ** 2))
 
 
+def _yaw(quat_wxyz) -> float:
+    w, x, y, z = quat_wxyz
+    return float(np.arctan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z)))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("-c", "--config", default="g1_supermimic_motion")
@@ -121,6 +126,7 @@ def main():
     pelvis_xy, reference_pelvis, foot_pos = [], [], []
     feet = [env.model.body(f"{side}_ankle_roll_link").id for side in ("left", "right")]
     fell_at = None
+    start_yaw = reference_start_yaw = None
     for step in range(args.steps):
         start = time.perf_counter()
         pipeline.step()
@@ -130,6 +136,8 @@ def main():
         gravity_z = _cos_tilt(quat)
         heights.append(height)
         pelvis_xy.append(np.array(env.data.qpos[:2]))
+        if start_yaw is None:
+            start_yaw = _yaw(quat)
         foot_pos.append(np.array(env.data.xpos[feet]))
         tilts.append(float(np.degrees(np.arccos(np.clip(gravity_z, -1, 1)))))
         if not np.isfinite(env.data.qpos).all():
@@ -140,6 +148,8 @@ def main():
             reference = motion.data["joint_pos"][frame].numpy()[reference_index]
             joint_errors.append(float(np.abs(np.asarray(env.dof_pos) - reference).mean()))
             reference_pelvis.append(motion.data["body_pos_w"][frame, pelvis].numpy())
+            if reference_start_yaw is None:
+                reference_start_yaw = _yaw(motion.data["body_quat_w"][frame, pelvis].numpy())
             height_errors.append(abs(height - float(reference_pelvis[-1][2])))
             gravity_errors.append(abs(gravity_z - _cos_tilt(motion.data["body_quat_w"][frame, pelvis].numpy())))
             fallen = height_errors[-1] > 0.25 or gravity_errors[-1] > 0.8
@@ -173,6 +183,15 @@ def main():
             for j in np.flatnonzero(over.max(axis=0) > 0)
         } if len(over) else {},
     }
+    drift = None
+    if reference_pelvis:
+        # Both paths from their first tick, the reference turned to the robot's starting heading.
+        # The policy sees only the reference's relative motion, so a drift is never corrected.
+        turn = start_yaw - reference_start_yaw
+        rotation = np.array([[np.cos(turn), -np.sin(turn)], [np.sin(turn), np.cos(turn)]])
+        robot_path = np.asarray(pelvis_xy) - pelvis_xy[0]
+        reference_path = (np.asarray(reference_pelvis)[:, :2] - reference_pelvis[0][:2]) @ rotation.T
+        drift = np.linalg.norm(robot_path - reference_path, axis=1)
     report = {
         "config": args.config,
         "checkpoint": str(getattr(cfg.policy, "checkpoint", "")),
@@ -190,6 +209,10 @@ def main():
         "pelvis_travel_xy_m": np.ptp(pelvis_xy, axis=0).round(3).tolist(),
         "reference_pelvis_travel_xy_m": (
             np.ptp(np.asarray(reference_pelvis, dtype=float), axis=0)[:2].round(3).tolist() if reference_pelvis else None
+        ),
+        # Horizontal pelvis distance from where the reference puts it: largest, and at the last tick.
+        "pelvis_drift_from_reference_m": (
+            {"max": round(float(drift.max()), 3), "end": round(float(drift[-1]), 3)} if drift is not None else None
         ),
         # Per foot (left, right): horizontal travel and highest lift above its lowest point; steps show up here.
         "foot_travel_xy_m": np.linalg.norm(np.ptp(foot_pos, axis=0)[:, :2], axis=-1).round(3).tolist(),
