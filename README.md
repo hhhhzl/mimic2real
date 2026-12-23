@@ -222,6 +222,10 @@ With OptiTrack Motive tracking the pelvis, `--mocap-body <ID> --mocap-server <Mo
 reads and records it every tick; check the stream first with `tools/watch_mocap.py`
 ([motion capture](docs/deployment.md#motion-capture)).
 
+The program can also run on the robot's own computer, started and stopped over WiFi from another
+machine with `tools/robot_remote.py`; then no cable can drop the link. The steps are in
+[docs/first-robot-session.md](docs/first-robot-session.md).
+
 ## Results
 
 **Real robot**, G1 29-DoF, 2026-12-15, controlled from the MacBook Pro M2. The gantry rope stayed
@@ -257,7 +261,7 @@ and every measurement are in [docs/results.md](docs/results.md).
 |---|---|
 | [docs/training.md](docs/training.md) | resume, evaluate, memory and time on a Mac, several GPUs, differences from the official SuperMimic |
 | [docs/deployment.md](docs/deployment.md) | robot checklist, motion capture, macOS changes, the simulated robot |
-| [docs/first-robot-session.md](docs/first-robot-session.md) | the first session's steps: composite motions with the released and the official policies, motion capture |
+| [docs/first-robot-session.md](docs/first-robot-session.md) | the first session's steps: composite motions with the released and the official policies, motion capture, the program on the robot's own computer driven over WiFi |
 | [docs/results.md](docs/results.md) | robot log by log, sim-to-real gap, reference measurements |
 | [docs/development.md](docs/development.md) | repository layout, all tools, upstream versions and patches |
 | [docs/plan.md](docs/plan.md) | plan for more policies, trainers and robots |

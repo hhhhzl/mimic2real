@@ -14,9 +14,24 @@ what the motion capture really gives (noise, latency, occlusions, the rigid body
 from the pelvis). The next training run takes its position-error ranges from these
 measurements.
 
-Run everything from the repository root on the Mac, with `.venv-deploy` installed as in the
-[README](../README.md#3-sim2real). The remote's buttons are in
-[deployment.md](deployment.md#remote-buttons-of-run_robotpy).
+The robot program runs on the robot's own computer (the G1's Jetson Orin), and everything is
+driven from the GPU server over the robot's WiFi with `tools/robot_remote.py`. That tool copies
+the code and files there, starts and stops the program, and pulls the records back. Commands
+below run on the server from the repository root. The remote's buttons are in
+[deployment.md](deployment.md#remote-buttons-of-run_robotpy). The Ethernet flow from a Mac in
+the [README](../README.md#run-on-the-robot) still works.
+
+## Safety
+
+- The remote is the emergency stop. Someone holds it whenever the robot moves. B (damping) works
+  whatever the network does, because the program runs on the robot itself.
+- New policies run with the robot hanging on the gantry.
+- The program runs in a tmux session on the robot, so a dropped SSH or WiFi connection does not
+  end it.
+- `robot_remote.py stop` sends SIGINT. `run_robot.py` then damps the robot, holds the damping
+  2 s and exits; SIGTERM and SIGHUP do the same. Nothing in this flow kills the program. If stop
+  times out, press B. Never `kill -9` it: the robot would stop getting commands mid-motion.
+- Starting and stopping over the network is not an emergency stop.
 
 ## What the simulation predicts
 
@@ -46,7 +61,7 @@ rigid body's offset measured (step 3).
 
 On the GPU server, after training:
 
-| what | where | goes to (on the Mac) |
+| what | where | goes to (in the robot's checkout) |
 |---|---|---|
 | 50k export | `<outputs>/onboard_sensors/001/portable_policy/` | `policies/official_supermimic_50k/` |
 | 100k export | `<outputs>/onboard_sensors/002/portable_policy/` | `policies/official_supermimic_100k/` |
@@ -72,47 +87,72 @@ blends to the start pose in 2 s, and ends holding its last frame.
 | a program inside a walk, then the walk resumes | `walk_duck_shallow`, `walk_side_left` |
 | simulation only | `stand_duck_deep`: its left knee reaches 123 % of the speed limit |
 
-## 0. Before the session, on the Mac
+## 0. Before the session, on the server
 
-1. Update the repository (`onnx` and `onnxruntime`, which the official actor runs on, come with
-   RoboJuDo-Plus's requirements):
+1. Log in to the robot with a key, once (it asks for the robot's password one time):
 
    ```bash
-   git pull
+   ssh-copy-id unitree@<robot address>
    ```
 
-2. Copy the files. Set the server's SSH login and the folder that holds the training outputs
-   once per shell:
+   Then, in every shell:
 
    ```bash
-   SERVER=<user>@<server address>
+   export MIMIC2REAL_ROBOT=unitree@<robot address>
+   export MIMIC2REAL_ROBOT_DIR=<our folder>/mimic2real   # the checkout on the robot, under its home folder
+   R="python3 tools/robot_remote.py"
    OUTPUTS=<outputs folder on the server>
-   mkdir -p policies data/motions
-   rsync -av -e ssh $SERVER:$OUTPUTS/onboard_sensors/001/portable_policy/ policies/official_supermimic_50k/
-   rsync -av -e ssh $SERVER:$OUTPUTS/onboard_sensors/002/portable_policy/ policies/official_supermimic_100k/
-   rsync -av -e ssh $SERVER:$OUTPUTS/robot_motions/first_session/ data/motions/first_session/
    ```
 
-   Without rsync, `scp -r $SERVER:<folder> <new local folder>` does the same; the local folder
-   must not exist yet.
+   The robot is shared: keep everything of ours in one folder there. The robot needs tmux
+   (`sudo apt install tmux`); `start` refuses without it, since the program would then end with
+   the SSH connection.
 
-3. Run each policy once against the simulated robot. This is the real-time check: the GPU
-   server is too slow and too loaded to run the robot program at 50 Hz, the Mac is not.
-   `check_deploy_on_dds_sim.py` uses `policies/official_supermimic`, so point that link at the
-   export under test:
+2. The upstream code the robot needs, once (the patch is the CRC speed-up of the Unitree SDK):
 
    ```bash
-   M=data/motions/first_session/stand_side_left.npz
-   ln -sfn official_supermimic_100k policies/official_supermimic
-   .venv-deploy/bin/python tools/check_deploy_on_dds_sim.py --stack robojudo -c g1_official_supermimic_motion_real --motion $M --mocap
-   ln -sfn official_supermimic_50k policies/official_supermimic
-   .venv-deploy/bin/python tools/check_deploy_on_dds_sim.py --stack robojudo -c g1_official_supermimic_motion_real --motion $M --mocap
-   .venv-deploy/bin/python tools/check_deploy_on_dds_sim.py --stack robojudo -c g1_supermimic_motion_real --motion $M --mocap
+   git submodule update --init --checkout third_party/RoboJuDo-Plus third_party/unitree_sdk2_python third_party/supermimic_mjlab
+   git submodule update --init --checkout --depth 1 third_party/cyclonedds
+   git -C third_party/unitree_sdk2_python switch -c mac 814556d15970dd2ecf1c9984e845ca02ab07e206
+   git -C third_party/unitree_sdk2_python apply "$PWD/patches/unitree_sdk2_python-macos.patch"
    ```
 
-   In each printed summary: `fell_under_policy` false, few `frame_drops` with a small
-   `max_overrun_ms`, and `mocap.ok` true. If the official actor drops many more frames than the
-   released checkpoint, the Mac cannot run it in time: stop there.
+3. Copy the code and build the robot's environment:
+
+   ```bash
+   $R push-code
+   $R shell -- bash tools/install_robot_env.sh
+   ```
+
+   `push-code` copies this checkout's files (tracked, and new ones git does not ignore) plus the
+   robot's share of `third_party/` (RoboJuDo-Plus's code and G1 model, the patched SDK, the
+   CycloneDDS source and the released checkpoint), about 110 MB, into that folder on the robot.
+   It also writes the commits it
+   copied to `DEPLOYED` there. Run it again after every code change.
+   `tools/install_robot_env.sh` needs internet on the robot and no sudo. It builds CycloneDDS,
+   then `.venv-deploy` with Python 3.12 and `tools/robot_requirements.txt` (torch from PyTorch's
+   CPU index), and ends by printing `imports ok`; about 1.5 GB in all. uv, its Python and its cache
+   stay inside the checkout too (`.uv/`), so deleting the folder removes everything. Run it again
+   only when the requirements change or after moving the folder.
+
+4. Copy the policies and the motions:
+
+   ```bash
+   $R push $OUTPUTS/onboard_sensors/001/portable_policy policies/official_supermimic_50k
+   $R push $OUTPUTS/onboard_sensors/002/portable_policy policies/official_supermimic_100k
+   $R push $OUTPUTS/robot_motions/first_session data/motions/first_session
+   ```
+
+5. Time the official actor on the robot's computer:
+
+   ```bash
+   $R shell -- .venv-deploy/bin/python tools/time_official_actor.py policies/official_supermimic_100k
+   ```
+
+   Loading checks the copy against the trainer's actions. The control loop runs at 50 Hz, so the
+   call must stay far below 20 ms, also at the 99th percentile. On the G1's Orin both exports
+   take 4.0 ms (99th percentile 4.1 ms, the slowest of 2,000 calls 4.5 ms). The first run in
+   step 3 records every tick's timing too.
 
 ## 1. Motion capture, robot still
 
@@ -120,27 +160,36 @@ blends to the start pose in 2 s, and ends holding its last frame.
    distances that all differ. Stand the robot straight facing Motive's +x, select the markers,
    right-click → Create Rigid Body, and note its Streaming ID. Streaming on, Up Axis Z, meters,
    Rigid Bodies on.
-2. Check the stream:
+2. Send Motive's stream to the robot. On a machine on Motive's network (Motive's own PC works),
+   run the relay, a single standard-library file
+   ([deployment.md](deployment.md#motion-capture)):
 
    ```bash
-   .venv-deploy/bin/python tools/watch_mocap.py --body <ID> --server <Motive's address>
+   python natnet_relay.py --motive <Motive's address> --to <robot address>:1511
    ```
 
-   The frame rate is steady, few skipped frames, and the yaw reads about 0 facing +x. If the Mac
-   cannot reach Motive's network, run `tools/natnet_relay.py` on a machine that can and use
-   `--relayed` here and `--mocap-relayed` below
-   ([deployment.md](deployment.md#motion-capture)).
-3. Measure with a tape the pelvis centre's offset from the rigid body's origin (the markers'
+3. Check the stream on the robot:
+
+   ```bash
+   $R shell -- .venv-deploy/bin/python tools/watch_mocap.py --body <ID> --relayed --seconds 20
+   ```
+
+   The frame rate is steady, few skipped frames, and the yaw reads about 0 facing +x. Compare
+   the frames it misses with the relay's own report: the difference is what the WiFi loses.
+4. Measure with a tape the pelvis centre's offset from the rigid body's origin (the markers'
    centre): X forward, Y left, in metres. Z comes from the first run.
 
 ## 2. The robot on the gantry
 
 ```bash
-.venv-deploy/bin/python tools/watch_robot_state.py --interface en7
+$R shell -- .venv-deploy/bin/python tools/watch_robot_state.py --interface eth0 --seconds 20
 ```
 
-Check the message rate, gaps, motor temperatures and joints at their limits. `en7` stands for
-the wired interface; use yours below too.
+Check the message rate, gaps, motor temperatures and joints at their limits. This G1 publishes
+LowState at 1 kHz; about 5 % of the messages arrive twice with the same tick (counted under
+`tick_step` "other"), which does no harm: the program reads the latest state. `eth0` is the
+Orin's interface to the robot's internal network, the configs' default; `$R shell -- ip -br addr`
+lists the interfaces if it differs (then pass `--net-if` below).
 
 ## 3. The released checkpoint (its first run also measures the mount height)
 
@@ -148,21 +197,26 @@ Mark the start position on the floor with tape. Floor space: 1.5 m around the st
 5 m ahead and 1 m to each side for the walks.
 
 ```bash
-mkdir -p outputs/robot_runs
-caffeinate -i -s .venv-deploy/bin/python -u tools/run_robot.py -c g1_supermimic_motion_real --net-if en7 \
+$R start --label released-stand_home -- -c g1_supermimic_motion_real \
   --motion data/motions/first_session/stand_home.npz \
-  --mocap-body <ID> --mocap-server <Motive's address> --mocap-mount <X> <Y> 0 \
-  2>&1 | tee -i outputs/robot_runs/$(date +%H%M%S)-released-stand_home.log
+  --mocap-body <ID> --mocap-relayed --mocap-mount <X> <Y> 0
 ```
 
-Buttons: Y (default pose), X once it is reached (tracking), B (damping) after the motion ends,
-L1+R1+A (exit). Each run writes its per-tick record to `outputs/robot_logs/<UTC time>_<config>/`.
+`start` asks before it starts the program, which releases the robot's own motion service: the
+joints go limp. Then on the remote: Y (default pose), X once it is reached (tracking), B
+(damping) after the motion ends, L1+R1+A (exit). From the server, `$R stop` ends the program at
+any point (damping first), `$R status` and `$R log --follow` show its console, and `$R attach`
+opens the tmux session (detach with Ctrl+B, then D). Only one program runs at a time: `start`
+refuses while the session exists. Each run writes its per-tick record to
+`outputs/robot_logs/<UTC time>_<config>/` and its console to `outputs/robot_runs/` on the robot;
+`$R pull` copies both into the same folders here.
 
 The mount height: in `stand_home` the reference pelvis stands at 0.773 m from frame 200 to 600.
-With Z = 0 the record holds the rigid body's height, so
+With Z = 0 the record holds the rigid body's height, so after `$R pull`, with any environment
+that has numpy and this repository:
 
 ```bash
-.venv-deploy/bin/python - outputs/robot_logs/<that run's folder> <<'EOF'
+.venv/bin/python - outputs/robot_logs/<that run's folder> <<'EOF'
 import sys
 import numpy as np
 from mimic2real.deploy.tick_recorder import load_record
@@ -176,7 +230,7 @@ From here on every run passes `--mocap-mount <X> <Y> <Z>`. The official actor's 
 pelvis height directly, and with the rigid body 10 cm above the pelvis a 20° lean moves the
 tracked point 3 cm sideways unless Z is right.
 
-Then play the motions in this order, with the same command and `--motion` changed:
+Then play the motions in this order, with the same command, `--motion` and `--label` changed:
 
 1. `stand_home`
 2. `stand_duck_shallow`, `stand_retreat`, `stand_side_right`, `stand_side_left`
@@ -191,10 +245,9 @@ in simulation 0.1–1.5 m.
 ## 4. The official actor: 100k, then 50k, on the gantry only
 
 ```bash
-caffeinate -i -s .venv-deploy/bin/python -u tools/run_robot.py -c g1_official_supermimic_motion_real --net-if en7 \
+$R start --label 100k-<motion> -- -c g1_official_supermimic_motion_real \
   --policy-dir policies/official_supermimic_100k --motion data/motions/first_session/<motion>.npz \
-  --mocap-body <ID> --mocap-server <Motive's address> --mocap-mount <X> <Y> <Z> --mocap-stop-on-loss \
-  2>&1 | tee -i outputs/robot_runs/$(date +%H%M%S)-100k-<motion>.log
+  --mocap-body <ID> --mocap-relayed --mocap-mount <X> <Y> <Z> --mocap-stop-on-loss
 ```
 
 - The program does not start without `--mocap-body`, and the policy stops if a tick comes without
@@ -208,14 +261,14 @@ caffeinate -i -s .venv-deploy/bin/python -u tools/run_robot.py -c g1_official_su
   away, more than 0.5 m from the tape: that is the walk-away seen in simulation. If the log says
   `Odometry has no fresh pose`, check the markers before the next run.
 - Expected from simulation: the standing motions end within a few centimetres of the tape.
-- Repeat with `--policy-dir policies/official_supermimic_50k` and `50k` in the log name.
+- Repeat with `--policy-dir policies/official_supermimic_50k` and `50k` in the label.
 
 ## 5. After the session
 
-Copy the records and logs back to the server:
+Copy the records and console logs back to the server:
 
 ```bash
-rsync -av -e ssh outputs/robot_logs outputs/robot_runs $SERVER:<session folder on the server>/
+$R pull
 ```
 
 Each record has, per tick, the joints, the commands, the timing, the motion-capture pose

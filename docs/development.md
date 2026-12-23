@@ -101,12 +101,15 @@ Tools marked "deploy" run with `.venv-deploy/bin/python`, the others with `.venv
 | `tools/unitree_dds_sim.py` | headless G1 that speaks the robot's low-level DDS interface on `lo0` (see [deployment.md](deployment.md#the-simulated-robot)) |
 | `tools/check_unitree_env_safety.py` | drive `UnitreeSdkEnv` against the simulated robot and check every command mode and watchdog (16 checks) |
 | `tools/check_deploy_on_dds_sim.py --stack robojudo\|kyrie` | run a whole real-robot program against the simulated robot with a scripted operator: start, default pose, policy, gantry release, stop. Logs and JSON summary in `outputs/sim_runs/` |
+| `tools/robot_remote.py push-code\|push\|start\|stop\|status\|log\|attach\|pull\|shell` | from another machine over SSH (`MIMIC2REAL_ROBOT=user@host`): copy the code and files to the robot's computer, run `run_robot.py` there in tmux, stop it with SIGINT (damping first, never killed), pull the records back ([first-robot-session.md](first-robot-session.md)). Standard library only |
+| `tools/time_official_actor.py <policy dir>` | load an exported official actor (checked against the trainer's actions) and time single calls on this machine |
 
 **Setup**
 
 | command | what it does |
 |---|---|
 | `tools/install_dds_macos.sh` | build CycloneDDS, install unitree_sdk2_python with the macOS patch into `.venv-deploy`, verify both |
+| `tools/install_robot_env.sh` | on the robot's computer (Linux, aarch64): build CycloneDDS, then `.venv-deploy` with Python 3.12, `tools/robot_requirements.txt`, the cyclonedds binding and the editable packages; no sudo |
 | `tools/save_patches.py [--check]` | save the local changes of supermimic_mjlab and unitree_sdk2_python to `patches/`, or check that they are saved |
 
 ## Notes

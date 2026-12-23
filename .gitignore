@@ -9,6 +9,9 @@
 /logs/
 /assets/*.mjb
 
+# uv, its Python and cache on the robot's computer (tools/install_robot_env.sh)
+/.uv/
+
 # Virtual environments live in *.nosync folders (iCloud leaves them alone) behind .venv symlinks.
 .venv
 .venv-*

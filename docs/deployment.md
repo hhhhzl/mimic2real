@@ -4,7 +4,8 @@ The robot commands are in the [README](../README.md#3-sim2real). This page has t
 through first, motion capture, the official SuperMimic policy that reads the pelvis position, the
 simulation check to run before it goes on the robot, what was changed to control the robot from
 macOS, and how the simulated robot works. The steps of the first session with the composite motions
-are in [first-robot-session.md](first-robot-session.md).
+are in [first-robot-session.md](first-robot-session.md); there the program runs on the robot's own
+computer, driven over WiFi from the GPU server with `tools/robot_remote.py`.
 
 ## Before running on the robot
 
@@ -266,6 +267,8 @@ and configs.
 | `mimic2real/deploy/g1_supermimic_cfg.py` | `g1_supermimic_motion_real`: released checkpoint, four-mode remote mapping, 100 ms command and state timeouts | real-robot config for the Python env |
 | same | `g1_supermimic_motion_mac`, `g1_supermimic_motion_real_mac`: the same configs with the checkpoint trained on the Mac | |
 | `mimic2real/mocap/`, `unitree_env.py`, `run_robot.py` | [motion capture](#motion-capture) as a fourth odometry source (`odometry_type="MOCAP"`, `--mocap-*`); `tools/watch_mocap.py`, `tools/natnet_relay.py` | RoboJuDo-Plus knows ZED and Unitree's own odometry only |
+| `tools/run_robot.py` | SIGTERM, SIGHUP and SIGINT damp the robot, hold the damping `--stop-hold` seconds (2) and exit; an error in the loop damps too | a stop from another machine (or a dropped SSH session) must not leave the robot without commands mid-motion |
+| `tools/robot_remote.py`, `tools/install_robot_env.sh`, `tools/robot_requirements.txt` | run the program on the robot's own computer: copy the code, build its environment there (CycloneDDS from source, CPU torch), start it in tmux, stop it with SIGINT, pull the records | a cable to a laptop dropped the link in four of six runs on 2026-12-15; on the robot the program does not depend on the network |
 
 ## The simulated robot
 
