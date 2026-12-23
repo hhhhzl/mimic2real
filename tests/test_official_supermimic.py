@@ -1,8 +1,9 @@
 """The official SuperMimic actor with a root-position goal: network, observation, goal, RoboJuDo policy.
 
 A small random export in the real file format stands in for a trained policy. The network
-is checked against an independent numpy implementation; the goal against hand-computed
-cases. The RoboJuDo policy tests need robojudo and are skipped without it.
+(ONNX Runtime, and its torch reference) is checked against an independent numpy
+implementation; the goal against hand-computed cases. The network tests need onnx and
+onnxruntime, the RoboJuDo policy tests robojudo; each is skipped without them.
 """
 
 import hashlib
@@ -155,6 +156,8 @@ def write_motion(path, frames=60, layout="trainer", joint_order=None, seed=1):
 
 @pytest.fixture
 def export(tmp_path):
+    pytest.importorskip("onnx")
+    pytest.importorskip("onnxruntime")
     return write_export(tmp_path / "policy")
 
 
@@ -163,9 +166,25 @@ def test_actor_matches_an_independent_forward_pass(export):
     actor = om.PortableActor(folder)
     rng = np.random.default_rng(3)
     goal, history = rng.normal(size=670), rng.normal(size=(10, 93))
-    np.testing.assert_allclose(actor(goal, history), reference_forward(arrays, goal, history, (16, 8)), atol=2e-5)
+    expected = reference_forward(arrays, goal, history, (16, 8))
+    np.testing.assert_allclose(actor(goal, history), expected, atol=2e-5)
+    np.testing.assert_allclose(actor.reference(goal, history), expected, atol=2e-5)
     batch = actor(np.stack((goal, goal)), np.stack((history, history)))
     assert batch.shape == (2, 29)
+    assert actor.check_error <= om.ORACLE_TOLERANCE  # checked against torch: no oracle file here
+
+
+def test_actor_is_checked_against_the_trainers_actions(export):
+    folder, arrays = export
+    rng = np.random.default_rng(4)
+    goal, history = rng.normal(size=(4, 670)), rng.normal(size=(4, 10, 93))
+    actions = np.stack([reference_forward(arrays, g, h, (16, 8)) for g, h in zip(goal, history)])
+    oracle = {"goal": goal.astype(np.float32), "history": history.astype(np.float32)}
+    np.savez(folder / "native_policy_oracle.npz", **oracle, action=actions.astype(np.float32))
+    assert om.PortableActor(folder).check_error < 2e-5
+    np.savez(folder / "native_policy_oracle.npz", **oracle, action=(actions + 0.01).astype(np.float32))
+    with pytest.raises(ValueError, match="differs from the trainer's actions"):
+        om.PortableActor(folder)
 
 
 def test_actor_refuses_altered_weights_and_scaled_positions(export, tmp_path):
@@ -248,6 +267,7 @@ def test_alignment_moves_the_reference_onto_the_robot(tmp_path):
 def policy_setup(tmp_path):
     """The policy class, its configs and an export in the configured joint order and gains."""
     pytest.importorskip("robojudo")
+    pytest.importorskip("onnxruntime")
     import mimic2real.deploy.g1_supermimic_cfg as configs
     from mimic2real.deploy.official_supermimic_policy import OfficialSuperMimicMotionPolicy
 

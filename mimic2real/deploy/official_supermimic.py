@@ -21,11 +21,18 @@ Positions in the goal are metric and not normalized, so the robot's pelvis posit
 matters at the centimetre level: on the robot it comes from motion capture. The reference
 is moved once, at the start, onto the robot's heading and floor position (height kept).
 
+The control loop runs the network through ONNX Runtime as one call. Run op by op with
+torch, each of its ~35 operations gives up Python's GIL and waits to take it back, and in
+the robot program a busy thread (the 500 Hz DDS state handler) makes each wait up to the
+interpreter's 5 ms switch interval: 15-140 ms per tick on a loaded machine, against 3 ms
+for the single call. torch computes the same network as the load-time reference.
+
 Nothing here imports RoboJuDo or a simulator; ``official_supermimic_policy`` wraps it.
 """
 
 import hashlib
 import json
+import math
 from pathlib import Path
 
 import numpy as np
@@ -42,6 +49,8 @@ SENSOR_NOISE_HALF_WIDTHS = {
     "joint_vel": 0.5,
     "last_action": 0.0,
 }
+# The ONNX actor must give the trainer's actions (native_policy_oracle.npz) to this tolerance.
+ORACLE_TOLERANCE = 1e-4
 
 
 # -- quaternions, wxyz -------------------------------------------------------------------
@@ -211,10 +220,71 @@ class MotionGoal:
 
 
 # -- the network ---------------------------------------------------------------------------
+def actor_onnx(arrays, layers, eps, layer_norm_eps):
+    """The actor as an ONNX graph (opset 17) from the exported weights: inputs ``goal``
+    (batch, 670) and ``history`` (batch, 10, 93), output ``action`` (batch, 29)."""
+    import onnx
+    from onnx import TensorProto, helper, numpy_helper
+
+    nodes, initializers = [], []
+
+    def constant(value):
+        name = f"constant_{len(initializers)}"
+        initializers.append(numpy_helper.from_array(np.asarray(value), name))
+        return name
+
+    def add(op, inputs, **attributes):
+        output = f"value_{len(nodes)}"
+        nodes.append(helper.make_node(op, inputs, [output], **attributes))
+        return output
+
+    def normalize(value, prefix):
+        centered = add("Sub", [value, constant(arrays[prefix + "._mean"])])
+        return add("Div", [centered, constant(arrays[prefix + "._std"] + np.float32(eps))])
+
+    def mlp(value, prefix):
+        for index in range(0, 3 * layers + 1, 3):
+            value = add("Gemm", [value, constant(arrays[f"{prefix}.{index}.weight"]),
+                                 constant(arrays[f"{prefix}.{index}.bias"])], transB=1)
+            if index == 3 * layers:
+                return value
+            value = add("LayerNormalization", [value, constant(arrays[f"{prefix}.{index + 1}.weight"]),
+                                               constant(arrays[f"{prefix}.{index + 1}.bias"])],
+                        axis=-1, epsilon=float(layer_norm_eps))
+            # exact GELU: x * (1 + erf(x / sqrt 2)) / 2
+            erf = add("Erf", [add("Div", [value, constant(np.float32(math.sqrt(2.0)))])])
+            value = add("Mul", [add("Mul", [value, add("Add", [erf, constant(np.float32(1.0))])]),
+                                constant(np.float32(0.5))])
+        return value
+
+    latent = add("Tanh", [mlp(normalize("goal", "goal_normalizers.motion"), "encoders.motion")])
+    observations = add("Reshape", [normalize("history", "obs_normalizer"), constant(np.array([0, -1], np.int64))])
+    action = mlp(add("Concat", [latent, observations], axis=1), "decoder")
+    nodes.append(helper.make_node("Identity", [action], ["action"]))
+    goal_width = arrays["goal_normalizers.motion._mean"].shape[-1]
+    sensor_width = arrays["obs_normalizer._mean"].shape[-1]
+    action_width = arrays[f"decoder.{3 * layers}.weight"].shape[0]
+    graph = helper.make_graph(
+        nodes,
+        "official_supermimic_actor",
+        [
+            helper.make_tensor_value_info("goal", TensorProto.FLOAT, ["batch", goal_width]),
+            helper.make_tensor_value_info("history", TensorProto.FLOAT, ["batch", HISTORY_LENGTH, sensor_width]),
+        ],
+        [helper.make_tensor_value_info("action", TensorProto.FLOAT, ["batch", action_width])],
+        initializers,
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=8)
+    onnx.checker.check_model(model)
+    return model
+
+
 class PortableActor:
-    """The exported actor (LayerNorm + exact GELU MLPs), run with torch on the CPU."""
+    """The exported actor (LayerNorm + exact GELU MLPs): ONNX Runtime on the CPU in the control
+    loop, checked at load against the trainer's own actions and torch."""
 
     def __init__(self, directory, threads=1):
+        import onnxruntime
         import torch
 
         directory = Path(directory)
@@ -232,17 +302,16 @@ class PortableActor:
         weights = directory / "policy_weights.npz"
         if hashlib.sha256(weights.read_bytes()).hexdigest() != manifest["weights_sha256"]:
             raise ValueError(f"{weights}: SHA-256 differs from the manifest")
-        with np.load(weights, allow_pickle=False) as arrays:
-            if set(arrays.files) != set(manifest["parameter_shapes"]):
+        with np.load(weights, allow_pickle=False) as source:
+            if set(source.files) != set(manifest["parameter_shapes"]):
                 raise ValueError("Weight names differ from the manifest")
-            self.parameters = {
-                name: torch.from_numpy(np.array(arrays[name], dtype=np.float32)) for name in arrays.files
-            }
-        positions = self.parameters["goal_normalizers.motion._std"][0, 20 * manifest["action_dimension"]:][:30]
-        if not torch.all(positions == 1):
+            arrays = {name: np.array(source[name], dtype=np.float32) for name in source.files}
+        positions = arrays["goal_normalizers.motion._std"][0, 20 * manifest["action_dimension"]:][:30]
+        if not np.all(positions == 1):
             raise ValueError("The goal's position block must keep its metric scale")
         self.torch = torch
         torch.set_num_threads(threads)
+        self.parameters = {name: torch.from_numpy(value) for name, value in arrays.items()}
         self.joint_names = list(manifest["joint_names"])
         self.action_scale = np.asarray(manifest["action_scale"], dtype=np.float32)
         self.action_offset = np.asarray(manifest["action_offset"], dtype=np.float32)
@@ -250,6 +319,52 @@ class PortableActor:
         self.layers = len(manifest["hidden_dimensions"])
         self.eps = float(manifest["normalization_epsilon"])
         self.layer_norm_eps = float(manifest["layer_norm_epsilon"])
+
+        options = onnxruntime.SessionOptions()
+        options.intra_op_num_threads = threads
+        options.inter_op_num_threads = 1
+        options.execution_mode = onnxruntime.ExecutionMode.ORT_SEQUENTIAL
+        model = actor_onnx(arrays, self.layers, self.eps, self.layer_norm_eps)
+        self.session = onnxruntime.InferenceSession(
+            model.SerializeToString(), options, providers=["CPUExecutionProvider"]
+        )
+        self._check(directory / "native_policy_oracle.npz")
+
+    def _check(self, oracle_path):
+        """The ONNX actor against the trainer's recorded actions, or against torch without them."""
+        if oracle_path.is_file():
+            with np.load(oracle_path, allow_pickle=False) as oracle:
+                goal, history, expected = oracle["goal"], oracle["history"], oracle["action"]
+            source = "the trainer's actions"
+        else:
+            rng = np.random.default_rng(0)
+            goal = rng.normal(size=(4, self.goal_dimension)).astype(np.float32)
+            history = rng.normal(size=(4, HISTORY_LENGTH, self.observation_dimension)).astype(np.float32)
+            expected = self.reference(goal, history)
+            source = "torch"
+        error = float(np.abs(self(goal, history) - expected).max())
+        if not error <= ORACLE_TOLERANCE:
+            raise ValueError(f"The ONNX actor differs from {source} by {error:.2e} (allowed {ORACLE_TOLERANCE})")
+        self.check_error = error
+
+    def _shapes(self, goal, history):
+        goal = np.ascontiguousarray(goal, dtype=np.float32)
+        history = np.ascontiguousarray(history, dtype=np.float32)
+        single = goal.ndim == 1
+        if single:
+            goal, history = goal[None], history[None]
+        if goal.shape[-1] != self.goal_dimension or history.shape[-2:] != (
+            HISTORY_LENGTH,
+            self.observation_dimension,
+        ):
+            raise ValueError("Goal or history shape differs from the policy's")
+        return goal, history, single
+
+    def __call__(self, goal, history):
+        """The raw action for one ``goal`` (670,) and ``history`` (10, 93), or batches of them."""
+        goal, history, single = self._shapes(goal, history)
+        action = self.session.run(["action"], {"goal": goal, "history": history})[0]
+        return action[0] if single else action
 
     def _normalize(self, value, prefix):
         p = self.parameters
@@ -272,20 +387,12 @@ class PortableActor:
             value = functional.gelu(value, approximate="none")
         return value
 
-    def __call__(self, goal, history):
-        """The raw action for one ``goal`` (670,) and ``history`` (10, 93), or batches of them."""
+    def reference(self, goal, history):
+        """The same network with torch, op by op (the trainer's layers); not for the control loop."""
+        goal, history, single = self._shapes(goal, history)
         torch = self.torch
         with torch.inference_mode():
-            goal = torch.as_tensor(np.asarray(goal, dtype=np.float32))
-            history = torch.as_tensor(np.asarray(history, dtype=np.float32))
-            single = goal.ndim == 1
-            if single:
-                goal, history = goal[None], history[None]
-            if goal.shape[-1] != self.goal_dimension or history.shape[-2:] != (
-                HISTORY_LENGTH,
-                self.observation_dimension,
-            ):
-                raise ValueError("Goal or history shape differs from the policy's")
+            goal, history = torch.from_numpy(goal), torch.from_numpy(history)
             latent = torch.tanh(self._mlp(self._normalize(goal, "goal_normalizers.motion"), "encoders.motion"))
             observations = self._normalize(history, "obs_normalizer").reshape(history.shape[0], -1)
             action = self._mlp(torch.cat((latent, observations), dim=-1), "decoder").numpy()
