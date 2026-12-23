@@ -2,6 +2,8 @@
 
 import importlib.util
 import json
+import os
+import signal
 import subprocess
 import sys
 import threading
@@ -488,6 +490,8 @@ class StubPipeline(FakePipeline):
         super().step()
         if self.ticks == b.get("exit_after"):
             self.should_exit = True
+        if self.ticks == b.get("signal_after"):
+            os.kill(os.getpid(), b["signal"])
 
 
 @pytest.fixture
@@ -530,6 +534,7 @@ def run_robot(monkeypatch, tmp_path, motion_file):
         return built[-1]
 
     main.cfg = cfg
+    main.built = built
     return main
 
 
@@ -600,3 +605,22 @@ def test_run_robot_refuses_position_policies_without_motion_capture(run_robot, t
     (tmp_path / "policy_manifest.json").write_text("{}")
     run_robot(["--policy-dir", str(tmp_path), "--no-record"], exit_after=2)
     assert run_robot.cfg.policy.policy_dir == tmp_path.resolve()
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGHUP, signal.SIGINT])
+def test_run_robot_damps_before_exiting_on_stop_signals(run_robot, tmp_path, sig):
+    before = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)}
+    pipeline = run_robot(["--record-dir", str(tmp_path / "rec"), "--stop-hold", "0.01"], signal_after=5, signal=sig)
+    record = load_record(tmp_path / "rec")
+    assert record.manifest["exit_reason"] == f"stopped by {sig.name}"
+    assert pipeline.env.shutdown_calls == 1 and record.n_ticks == 5
+    assert {s: signal.getsignal(s) for s in before} == before  # handlers put back
+
+
+def test_run_robot_damps_on_errors_in_the_loop(run_robot, tmp_path):
+    with pytest.raises(RuntimeError):
+        run_robot(["--record-dir", str(tmp_path / "rec"), "--stop-hold", "0.01"], raise_at=3,
+                  error=RuntimeError("lost the robot"))
+    record = load_record(tmp_path / "rec")
+    assert record.manifest["exit_reason"] == "exception: RuntimeError: lost the robot"
+    assert run_robot.built[-1].env.shutdown_calls == 1

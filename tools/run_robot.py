@@ -12,6 +12,9 @@ and differs from the original in these points:
   * --mocap-body takes the pelvis from motion capture (OptiTrack Motive) as odometry, read
     and recorded every tick (mimic2real.mocap; docs/deployment.md, "Motion capture");
   * --policy-dir picks the exported official SuperMimic policy, whose configs need --mocap-body;
+  * SIGTERM, SIGHUP and SIGINT (Ctrl+C) damp the robot, hold the damping --stop-hold seconds and
+    then exit, as L1+R1+A does; an error in the loop also damps before the program ends. So a
+    remote stop (tmux send-keys C-c, kill) never leaves the robot without commands mid-motion;
   * RoboJuDo's own recorder and the GR00T options are left out.
 
 Usage:
@@ -32,6 +35,7 @@ if platform.machine().startswith("aarch64"):
 import argparse
 import gc
 import logging
+import signal
 import sys
 import time
 from pathlib import Path
@@ -79,6 +83,8 @@ def parse_args():
                        help="the pelvis origin in the rigid body's frame, m (rigid body built facing +x)")
     mocap.add_argument("--mocap-stop-on-loss", action="store_true",
                        help="damp the robot when no tracked pose arrives for 0.1 s (for policies that use it)")
+    parser.add_argument("--stop-hold", type=float, default=2.0,
+                        help="seconds the damping command is held after a stop signal, before the program exits")
     args = parser.parse_args()
     if args.mocap_body is None and (args.mocap_server or args.mocap_relayed):
         parser.error("--mocap-server / --mocap-relayed need --mocap-body")
@@ -156,6 +162,42 @@ def close_pipeline(pipeline):
         ctrl_manager.close()
 
 
+STOP_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
+
+
+class StopSignals:
+    """Turns SIGTERM, SIGHUP and SIGINT into a request the control loop answers by damping."""
+
+    def __init__(self):
+        self.name = None
+        self.previous = {}
+
+    def install(self):
+        for sig in STOP_SIGNALS:
+            self.previous[sig] = signal.signal(sig, self._handle)
+
+    def restore(self):
+        for sig, handler in self.previous.items():
+            signal.signal(sig, handler)
+        self.previous = {}
+
+    def _handle(self, signum, frame):
+        if self.name is None:
+            self.name = signal.Signals(signum).name
+        else:
+            logger.warning(f"{signal.Signals(signum).name} while stopping: the robot is already being damped")
+
+
+def damp(pipeline, reason):
+    """Damp the robot (the env's shutdown, as for L1+R1+A and an excessive frame drop)."""
+    shutdown = getattr(getattr(pipeline, "env", None), "shutdown", None)
+    if shutdown is None:
+        return False
+    logger.critical(f"Damping the robot: {reason}")
+    shutdown()
+    return True
+
+
 def main():
     args = parse_args()
     logger.info(f"Using config: {args.config}")
@@ -182,6 +224,8 @@ def main():
     gc.collect()
     gc.freeze()
 
+    stop = StopSignals()
+    stop.install()
     if not cfg.env.is_sim:
         pipeline.prepare()
     elif getattr(pipeline, "_has_default_pose_mode", False):
@@ -189,8 +233,15 @@ def main():
         logger.warning("Sim mode — holding default pose, press R to start motion")
 
     exit_reason = "the pipeline asked to exit"
+    damped = False
     try:
         while not getattr(pipeline, "should_exit", False):
+            if stop.name is not None:
+                exit_reason = f"stopped by {stop.name}"
+                damped = damp(pipeline, exit_reason)
+                if damped:
+                    sleep_precisely(args.stop_hold)
+                break
             start_wall_ns = time.time_ns()
             if recorder is not None:
                 recorder.begin_tick(start_wall_ns, time.monotonic_ns())
@@ -217,13 +268,18 @@ def main():
                         break
             elif recorder is not None:
                 recorder.finish_tick(busy, 0.0, frame_drop=False)
-    except KeyboardInterrupt:
-        exit_reason = "KeyboardInterrupt"
-        raise
     except BaseException as exc:
-        exit_reason = f"exception: {type(exc).__name__}: {exc}"
+        exit_reason = "KeyboardInterrupt" if isinstance(exc, KeyboardInterrupt) else (
+            f"exception: {type(exc).__name__}: {exc}")
+        if not damped:
+            try:
+                if damp(pipeline, exit_reason):
+                    sleep_precisely(args.stop_hold)
+            except BaseException:
+                logger.exception("Could not damp the robot")
         raise
     finally:
+        stop.restore()
         try:
             close_pipeline(pipeline)
         finally:
