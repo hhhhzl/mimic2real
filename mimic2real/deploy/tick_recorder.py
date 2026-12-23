@@ -216,10 +216,10 @@ class TickRecorder:
     """
 
     def __init__(self, pipeline, folder, *, config_name: str, cfg=None, argv=None,
-                 chunk_ticks: int = CHUNK_TICKS, pool_chunks: int = POOL_CHUNKS):
+                 chunk_ticks: int = CHUNK_TICKS, pool_chunks: int = POOL_CHUNKS, allowed_files=()):
         if chunk_ticks < 1 or pool_chunks < 2:
             raise ValueError("chunk_ticks must be >= 1 and pool_chunks >= 2")
-        self.folder = Path(check_record_dir(folder))
+        self.folder = Path(check_record_dir(folder, allowed=allowed_files))
         self.chunk_ticks = int(chunk_ticks)
         self._pipeline = pipeline
         self._env = getattr(pipeline, "env", None)
@@ -838,10 +838,11 @@ def default_record_dir(config_name: str, root=None) -> Path:
     return path
 
 
-def check_record_dir(folder) -> Path:
-    """A record folder must be new or empty, so two runs never mix."""
+def check_record_dir(folder, allowed=()) -> Path:
+    """A record folder must be new or empty, so two runs never mix. ``allowed``: names of files
+    the same run may already have written there (the motion-capture raw log)."""
     folder = Path(folder)
-    if folder.exists() and (not folder.is_dir() or any(folder.iterdir())):
+    if folder.exists() and (not folder.is_dir() or any(p.name not in allowed for p in folder.iterdir())):
         raise FileExistsError(f"record folder {folder} exists and is not empty")
     return folder
 

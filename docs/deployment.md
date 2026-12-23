@@ -134,8 +134,11 @@ feedback read the same values.
 ```
 
 Once a second it prints the frame rate, frames Motive skipped, the pelvis position in Motive's
-frame, yaw and speed. Facing +x, the yaw reads about 0. At the end it lists what to check (wrong ID,
-body never tracked, no packets). If the Mac cannot reach Motive's network, copy
+frame, yaw and speed. Facing +x, the yaw reads about 0. Below it comes one line per other rigid body
+in the stream (the balls, each a rigid body of its own): frames per second that carried it and how
+many had it tracked, its position, its speed between its last two tracked frames (timed by Motive's
+frame clock; 0 after a gap over 0.1 s) and its peak speed in that second. At the end it lists what
+to check (wrong ID, body never tracked, no packets). If the Mac cannot reach Motive's network, copy
 `tools/natnet_relay.py` (standard library only) to a machine that can, run
 `python natnet_relay.py --motive <Motive's address> --to <the Mac's address>:1511` there, and use
 `--relayed` instead of `--server`.
@@ -166,7 +169,8 @@ body never tracked, no packets). If the Mac cannot reach Motive's network, copy
 | record `mocap_pos`, `mocap_quat_wxyz` | the pelvis in Motive's frame (after the mount) |
 | record `mocap_time_mono_ns`, `mocap_age_ns`, `mocap_frame` | when the estimate holds, how old its newest capture was, Motive's frame number |
 | record `odom_source` | 6: a tracked pose within 0.1 s; 7: none, value held |
-| manifest `mocap` | the settings, frame and skipped-frame counts, Motive's latency, what to check |
+| manifest `mocap` | the settings, frame and skipped-frame counts, Motive's latency, the other rigid bodies seen and their frame counts, what to check |
+| `natnet.raw` in the record folder | every NatNet packet as received, so every rigid body (the balls too) and the loose markers at Motive's full rate; `mimic2real.mocap.natnet.raw_log_bodies(path)` splits it into per-body arrays (receive time on the tick record's monotonic clock, Motive's frame number, position, quaternion, tracked) |
 
 In a simulated walk with 1 mm capture noise at 100 Hz and 6.7 ms latency, the estimate is off by
 1.2 mm in position and 0.030 m/s in velocity (RMS). Without the IMU the velocity error is 0.096 m/s.

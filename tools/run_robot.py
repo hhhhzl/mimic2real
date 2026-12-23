@@ -10,7 +10,9 @@ and differs from the original in these points:
   * every tick of the main loop is recorded by mimic2real.deploy.tick_recorder into
     outputs/robot_logs/<UTC time>_<config>/ (--record-dir to choose, --no-record to turn off);
   * --mocap-body takes the pelvis from motion capture (OptiTrack Motive) as odometry, read
-    and recorded every tick (mimic2real.mocap; docs/deployment.md, "Motion capture");
+    and recorded every tick (mimic2real.mocap; docs/deployment.md, "Motion capture"); the
+    record folder also gets natnet.raw, every packet as received, so the other rigid bodies
+    (the balls) and loose markers are kept at Motive's full rate;
   * --policy-dir picks the exported official SuperMimic policy, whose configs need --mocap-body;
   * SIGTERM, SIGHUP and SIGINT (Ctrl+C) damp the robot, hold the damping --stop-hold seconds and
     then exit, as L1+R1+A does; an error in the loop also damps before the program ends. So a
@@ -33,6 +35,7 @@ if platform.machine().startswith("aarch64"):
     os.environ["OMP_NUM_THREADS"] = "1"
 
 import argparse
+import dataclasses
 import gc
 import logging
 import signal
@@ -142,6 +145,21 @@ def load_config(args):
     return cfg
 
 
+MOCAP_RAW_LOG = "natnet.raw"
+
+
+def with_mocap_raw_log(cfg, record_dir):
+    """Write every motion-capture packet into the record folder: returns the files the run
+    puts there before the tick record starts."""
+    mocap = getattr(cfg.env, "mocap", None)
+    if record_dir is None or mocap is None or getattr(cfg.env, "odometry_type", None) != "MOCAP":
+        return ()
+    path = str(Path(record_dir) / MOCAP_RAW_LOG)
+    cfg.env = cfg.env.model_copy(update={"mocap": dataclasses.replace(mocap, raw_log=path)})
+    logger.info(f"Motion capture: every packet (all rigid bodies) to {path}")
+    return (MOCAP_RAW_LOG,)
+
+
 def record_dir_from_args(args):
     if args.no_record:
         return None
@@ -203,6 +221,7 @@ def main():
     logger.info(f"Using config: {args.config}")
     cfg = load_config(args)
     record_dir = record_dir_from_args(args)
+    early_files = with_mocap_raw_log(cfg, record_dir)
 
     pipeline_class = getattr(robojudo.pipeline, cfg.pipeline_type)
     logger.info(f"Using pipeline: {cfg.pipeline_type} -> {pipeline_class}")
@@ -210,7 +229,8 @@ def main():
     recorder = None
     if record_dir is not None:
         try:
-            recorder = TickRecorder(pipeline, record_dir, config_name=args.config, cfg=cfg, argv=sys.argv)
+            recorder = TickRecorder(pipeline, record_dir, config_name=args.config, cfg=cfg, argv=sys.argv,
+                                    allowed_files=early_files)
         except BaseException:
             logger.critical("Could not start the tick record; use --no-record to run without it")
             close_pipeline(pipeline)

@@ -1,5 +1,6 @@
 """Per-tick recorder of tools/run_robot.py, with fake env / pipeline objects (no robot, no DDS)."""
 
+import dataclasses
 import importlib.util
 import json
 import os
@@ -10,12 +11,14 @@ import threading
 import time
 import types
 from enum import Enum
+from pathlib import Path
 
 import numpy as np
 import pytest
 
 from mimic2real.deploy import tick_recorder
 from mimic2real.deploy.tick_recorder import FIELD_NAMES, TickRecorder, load_record
+from mimic2real.mocap.odometry import MocapSettings
 from mimic2real.upstream import WORKSPACE
 
 REAL_SLEEP = time.sleep
@@ -471,6 +474,10 @@ class StubPipeline(FakePipeline):
 
     def __init__(self, cfg):
         super().__init__(cfg.motion_file, dt=0.005)
+        mocap = getattr(cfg.env, "mocap", None)
+        if mocap is not None and mocap.raw_log:  # as MocapOdometry opens it while the env is built
+            Path(mocap.raw_log).parent.mkdir(parents=True, exist_ok=True)
+            Path(mocap.raw_log).write_bytes(b"raw")
         self.prepared = False
         self.closed = []
         self.ctrl_manager = types.SimpleNamespace(close=lambda: self.closed.append("ctrl"))
@@ -536,6 +543,40 @@ def run_robot(monkeypatch, tmp_path, motion_file):
     main.cfg = cfg
     main.built = built
     return main
+
+
+@dataclasses.dataclass(frozen=True)
+class MocapEnvCfg:
+    odometry_type: str
+    mocap: MocapSettings
+    is_sim: bool = False
+
+    def model_copy(self, update):
+        return dataclasses.replace(self, **update)
+
+
+def test_run_robot_keeps_the_mocap_raw_log_in_the_record_folder(run_robot, tmp_path):
+    run_robot.cfg.env = MocapEnvCfg("MOCAP", MocapSettings(body_id=3))
+    run_robot([], exit_after=3)
+    [folder] = (tmp_path / "robot_logs").iterdir()
+    assert run_robot.cfg.env.mocap.raw_log == str(folder / "natnet.raw")
+    assert (folder / "natnet.raw").read_bytes() == b"raw" and load_record(folder).n_ticks == 3
+    # only the run that wrote the raw log may find it there
+    early = tmp_path / "early"
+    early.mkdir()
+    (early / "natnet.raw").write_bytes(b"raw")
+    assert tick_recorder.check_record_dir(early, allowed=("natnet.raw",)) == early
+    with pytest.raises(FileExistsError):
+        tick_recorder.check_record_dir(early)
+
+
+def test_run_robot_writes_no_mocap_raw_log_without_motion_capture_or_record(run_robot, tmp_path):
+    run_robot.cfg.env = MocapEnvCfg("UNITREE", MocapSettings(body_id=3))
+    run_robot([], exit_after=2)
+    run_robot.cfg.env = MocapEnvCfg("MOCAP", MocapSettings(body_id=3))
+    run_robot(["--no-record"], exit_after=2)
+    [folder] = (tmp_path / "robot_logs").iterdir()
+    assert not (folder / "natnet.raw").exists() and run_robot.cfg.env.mocap.raw_log is None
 
 
 def test_run_robot_records_by_default_and_on_normal_exit(run_robot, tmp_path):

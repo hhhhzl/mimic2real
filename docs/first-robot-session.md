@@ -147,8 +147,11 @@
    - 在骨盆的刚性部位贴 3 个以上标记点：不要共线，两两距离各不相同。
    - 机器人站直、面朝 Motive 的 +x，选中这些点，右键 Create Rigid Body，记下 Streaming ID
      （下面写作 `<ID>`）。
+   - 每个小球也建成一个刚体：每个球上 3 个以上标记点，各个球的点位排布要互不相同，Motive 才
+     分得清；分别记下它们的 Streaming ID。
    - Streaming 面板：打开 Broadcast Frame Data 和 Rigid Bodies，Up Axis 选 Z，单位米。记下
-     Local Interface 的地址（Motive 发数据的网口）。
+     Local Interface 的地址（Motive 发数据的网口）。G1 和所有小球都在同一个数据流里，转发会全部
+     送到机器人。
 
 2. **在动捕机上开转发。** `tools/natnet_relay.py` 只用标准库，单独一个文件
    （[deployment.md](deployment.md#motion-capture)）。先确认动捕机能连到机器人：
@@ -167,15 +170,23 @@
 3. **在机器人上看动捕数据**（终端 A）：
 
    ```bash
-   $R shell -- .venv-deploy/bin/python tools/watch_mocap.py --body <ID> --relayed --seconds 20
+   $R shell -- .venv-deploy/bin/python tools/watch_mocap.py --body <ID> --relayed --seconds 30
    ```
 
-   每秒一行，看这几项：
+   每秒先打印 G1 的一行，看这几项：
    - `fps` 稳定，接近 Motive 的帧率；
    - `skipped` 很少。和转发报告的跳帧数比，差值就是 WiFi 上丢的；
    - `pelvis x y z` 和 `yaw`：面朝 +x 时 yaw 约为 0；
    - `age`：从 Motive 到机器人的延迟；
    - 最后的 JSON 里 `problems` 为空。
+
+   下面每个小球各一行（`body <球的 ID>`）：
+   - 这一秒里带着它的帧数和其中被跟踪到的帧数：放着不动时两者应该相等；
+   - 位置；
+   - 速度（按 Motive 的帧时间算，丢失超过 0.1 秒后重新出现时记为 0）和这一秒里的最高速度。
+
+   这 30 秒里把每个球各扔一次，看它在飞行中是否一直被跟踪、最高速度是否合理。某个球没有出现
+   在列表里，说明它的刚体没建好或 Rigid Bodies 没有发出来。
 
    出问题时：显示 `no tracked pose (other rigid bodies: [...])` 是 ID 填错了；fps 为 0 是数据
    没到机器人，依次看转发的计数、ping、Motive 是否在发。它 20 秒后自己退出。它和机器人程序
@@ -240,7 +251,9 @@ LowState 是 1 kHz，约 5 % 的消息会以同一个 tick 收到两次（算在
    ```
 
    每次运行都在机器人上写一份逐拍记录 `outputs/robot_logs/<UTC 时间>_<配置>/` 和一份控制台日志
-   `outputs/robot_runs/<时间>-<label>.log`，`$R pull` 把两者拷到服务器上的同名文件夹。
+   `outputs/robot_runs/<时间>-<label>.log`，`$R pull` 把两者拷到服务器上的同名文件夹。用动捕时，
+   记录文件夹里还有 `natnet.raw`：收到的每一个动捕包原样保存，所以所有刚体（包括小球）和散点
+   都以 Motive 的完整帧率留下来，时间和逐拍记录用同一个时钟，可以对齐。
 
 9. **算刚体的安装高度 Z。** `stand_home` 第 200 到 600 帧参考骨盆高 0.773 m。Z 填 0 时记录里
    就是刚体的高度。用任何装了 numpy、能导入本仓库的 Python 环境（例如 `.venv/bin/python`）：
@@ -302,5 +315,8 @@ $R pull
 
 每份记录逐拍包含：关节、指令、耗时、动捕位姿（`mocap_pos`、`mocap_quat_wxyz`）、它的延迟和
 Motive 的帧号、这一拍是否有新的跟踪位姿（`odom_source` 为 6）、策略跟的参考帧（`ref_frame`）；
-manifest 里有动作文件的 SHA-256、分段和事件帧、Motive 的延迟和跳帧数。由这些得出动捕的噪声、
-延迟、遮挡和标定偏移，每个策略在真机上离参考的漂移，以及在仿真里回放做对比。
+manifest 里有动作文件的 SHA-256、分段和事件帧、Motive 的延迟和跳帧数、见到的其他刚体及其帧数。
+同一文件夹里的 `natnet.raw` 有每个小球的完整轨迹，用
+`mimic2real.mocap.natnet.raw_log_bodies(<记录文件夹>/natnet.raw)` 按刚体拆成数组（接收时间、
+Motive 帧号、位置、姿态、是否跟踪到）。由这些得出动捕的噪声、延迟、遮挡和标定偏移，每个策略在
+真机上离参考的漂移，小球和机器人的相对位置，以及在仿真里回放做对比。

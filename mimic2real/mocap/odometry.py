@@ -17,16 +17,23 @@ moment and gives it in RoboJuDo's conventions:
 record. ``is_valid`` is False before the first tracked pose and when none has arrived for
 ``timeout`` seconds; in between, frames Motive drops are bridged with the IMU.
 
+The other rigid bodies in the stream (the balls, say) are kept too: ``others`` holds each
+one's newest pose, its frame counts and its speed. With ``settings.raw_log`` every packet is
+written as received (``natnet.RawLog``), so all bodies and loose markers can be read back at
+Motive's full rate (``natnet.raw_log_bodies``); its receive times use this object's clock.
+
 This module imports only numpy and the standard library.
 """
 
 from __future__ import annotations
 
 import logging
+import math
 import select
 import threading
 import time
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
+from pathlib import Path
 
 import numpy as np
 
@@ -53,10 +60,33 @@ class MocapSettings:
     timeout: float = 0.1  # s without a tracked pose: not valid
     stop_on_loss: bool = False  # the environment stops the robot when not valid (for policies that need it)
     wait: float = 5.0  # s the environment waits for the first tracked pose
+    raw_log: str | None = None  # file for every NatNet packet as received: all rigid bodies and markers
 
     def pelvis_settings(self) -> PelvisSettings:
         names = {f.name for f in fields(PelvisSettings)}
         return PelvisSettings(**{k: getattr(self, k) for k in names if hasattr(self, k)})
+
+
+OTHER_SPEED_GAP = 0.1  # s: an other body's speed only between tracked poses this close
+
+
+@dataclass
+class OtherBody:
+    """A rigid body in the stream other than the robot's."""
+
+    frames: int = 0  # frames that carried it
+    tracked: int = 0  # of those, frames with it tracked
+    number: int = -1  # Motive's frame number of its newest tracked pose
+    received: float = math.nan  # when that frame arrived (the odometry's clock)
+    timestamp: float = math.nan  # that frame's time on Motive's clock (s)
+    position: np.ndarray = field(default_factory=lambda: np.full(3, np.nan))  # m, Motive's frame
+    quaternion: np.ndarray = field(default_factory=lambda: np.array([1.0, 0.0, 0.0, 0.0]))  # wxyz
+    speed: float = 0.0  # m/s between its last two tracked poses (0 if over 0.1 s apart), Motive's clock
+    peak_speed: float = 0.0  # m/s, the highest ``speed`` since ``take_peak``
+
+    def take_peak(self):
+        peak, self.peak_speed = self.peak_speed, 0.0
+        return peak
 
 
 def _yaw_quaternion(q):
@@ -73,15 +103,22 @@ class MocapOdometry:
         self.settings = settings
         self.clock = clock
         self.estimator = PelvisEstimator(settings.pelvis_settings())
-        self.source = source if source is not None else natnet.NatNetSource(
-            settings.local_ip,
-            settings.server,
-            multicast=settings.multicast,
-            data_port=settings.data_port,
-            command_port=settings.command_port,
-        )
+        self.raw = None
+        if source is None:
+            if settings.raw_log:
+                Path(settings.raw_log).parent.mkdir(parents=True, exist_ok=True)
+                self.raw = natnet.RawLog(settings.raw_log)
+            source = natnet.NatNetSource(
+                settings.local_ip,
+                settings.server,
+                multicast=settings.multicast,
+                data_port=settings.data_port,
+                command_port=settings.command_port,
+                tap=None if self.raw is None else self.raw.write,
+            )
+        self.source = source
         self.counts = {"frames": 0, "skipped": 0, "untracked": 0, "absent": 0, "errors": 0}
-        self.other_bodies: set[int] = set()
+        self.others: dict[int, OtherBody] = {}
         self._last_number = None
         self._latencies: list[float] = []
         self._zero = None  # (inverse yaw quaternion, floor position) of the born place
@@ -133,7 +170,7 @@ class MocapOdometry:
             if b.id == self.settings.body_id:
                 body = b
             else:
-                self.other_bodies.add(b.id)
+                self._take_other(b, frame, received)
         if body is None:
             self.counts["absent"] += 1
             return
@@ -143,6 +180,31 @@ class MocapOdometry:
         if len(self._latencies) < 100_000:
             self._latencies.append(frame.latency)
         self.estimator.add_capture(received - frame.latency, received, frame.number, body.position, body.quaternion)
+
+    def _take_other(self, b, frame, received):
+        other = self.others.get(b.id)
+        if other is None:
+            other = self.others[b.id] = OtherBody()
+        other.frames += 1
+        if not b.tracked:
+            return
+        other.tracked += 1
+        if other.number >= 0 and frame.number > other.number:
+            dt = frame.timestamp - other.timestamp  # Motive's clock; arrival times jitter over a network
+            if not dt > 0:
+                dt = received - other.received
+            if 0 < dt <= OTHER_SPEED_GAP:
+                other.speed = float(np.linalg.norm(b.position - other.position)) / dt
+                other.peak_speed = max(other.peak_speed, other.speed)
+            else:  # back after an occlusion: where it went meanwhile is unknown
+                other.speed = 0.0
+        other.number, other.received, other.timestamp = frame.number, received, frame.timestamp
+        other.position, other.quaternion = b.position, b.quaternion
+
+    @property
+    def other_bodies(self) -> set[int]:
+        """Streaming IDs of the other rigid bodies seen so far."""
+        return set(self.others)
 
     def add_imu(self, stamp, specific_force, gyro):
         """One pelvis IMU sample (the robot environment's low-state handler calls this, 500
@@ -239,6 +301,8 @@ class MocapOdometry:
             "body_id": self.settings.body_id,
             "counts": dict(self.counts),
             "other_bodies": sorted(self.other_bodies),
+            "other_body_frames": {str(i): {"frames": o.frames, "tracked": o.tracked}
+                                  for i, o in sorted(self.others.items())},
             "latency_ms": None if not latency.size else {
                 "median": round(float(np.median(latency)) * 1e3, 2),
                 "p99": round(float(np.percentile(latency, 99)) * 1e3, 2),
@@ -247,6 +311,8 @@ class MocapOdometry:
         describe = getattr(self.source, "describe", None)
         if describe is not None:
             out["source"] = describe()
+        if self.raw is not None:
+            out["raw_log"] = {"path": str(self.settings.raw_log), "packets": self.raw.count}
         return out
 
     def problems(self) -> list[str]:
@@ -267,3 +333,5 @@ class MocapOdometry:
             self._thread.join(timeout=1.0)
             self._thread = None
         self.source.close()
+        if self.raw is not None:
+            self.raw.close()

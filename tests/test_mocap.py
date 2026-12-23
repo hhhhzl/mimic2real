@@ -278,6 +278,67 @@ def test_odometry_receives_from_its_thread_and_closes():
     assert odometry.counts["frames"] == 5
 
 
+def test_odometry_keeps_the_other_rigid_bodies_with_their_speed():
+    source, clock = FakeSource(), Clock()
+    source.frequency = 10_000_000  # Motive's timestamp clock, not its frame rate
+    odometry = MocapOdometry(MocapSettings(body_id=4), source=source, clock=clock, start=False)
+    robot = natnet.Body(4, np.array([0.0, 0.0, 0.79]), np.array([1.0, 0, 0, 0]))
+    for n in range(1, 6):
+        ball = natnet.Body(7, np.array([0.05 * n, 0.0, 1.0]), np.array([1.0, 0, 0, 0]), tracked=n != 3)
+        resting = natnet.Body(8, np.array([1.0, 1.0, 0.1]), np.array([1.0, 0, 0, 0]))
+        frame = natnet.Frame(n, [robot, ball, resting])
+        frame.timestamp = 0.01 * n  # 100 Hz; the frames all arrive in one burst
+        source.frames.append(frame)
+    odometry.poll()
+    ball, resting = odometry.others[7], odometry.others[8]
+    assert (ball.frames, ball.tracked, ball.number) == (5, 4, 5)
+    np.testing.assert_allclose(ball.position, [0.25, 0.0, 1.0])
+    assert ball.speed == pytest.approx(5.0)  # 5 cm per 10 ms frame, also across the untracked frame
+    assert ball.take_peak() == pytest.approx(5.0) and ball.peak_speed == 0.0
+    assert resting.speed == 0.0 and odometry.other_bodies == {7, 8}
+    back = natnet.Frame(30, [natnet.Body(7, np.array([2.0, 0.0, 1.0]), np.array([1.0, 0, 0, 0]))])
+    back.timestamp = 0.30  # tracked again 0.25 s later, 1.75 m away
+    source.frames.append(back)
+    odometry.poll()
+    assert ball.speed == 0.0 and ball.peak_speed == 0.0
+    assert odometry.describe()["other_body_frames"] == {"7": {"frames": 6, "tracked": 5},
+                                                       "8": {"frames": 5, "tracked": 5}}
+
+
+def test_the_raw_log_keeps_every_body_at_the_full_rate(tmp_path):
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    raw = tmp_path / "run" / "natnet.raw"
+    odometry = MocapOdometry(MocapSettings(body_id=2, local_ip="127.0.0.1", data_port=port, raw_log=str(raw)))
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+            for n in range(1, 9):
+                robot = natnet.Body(2, np.array([0.3, -0.2, 0.79]), np.array([1.0, 0, 0, 0]))
+                ball = natnet.Body(5, np.array([0.1 * n, 0.0, 1.2]), np.array([1.0, 0, 0, 0]))
+                sender.sendto(natnet.frame_packet(n, [robot, ball], markers=[(0.0, 2.0, 0.03)]),
+                              ("127.0.0.1", port))
+                time.sleep(0.01)
+        assert odometry.wait_for_pose(2.0)
+        deadline = time.monotonic() + 2.0
+        while odometry.counts["frames"] < 8 and time.monotonic() < deadline:
+            time.sleep(0.01)
+    finally:
+        odometry.close()
+    assert odometry.describe()["raw_log"] == {"path": str(raw), "packets": 8}
+    bodies, markers = natnet.raw_log_bodies(raw)
+    assert sorted(bodies) == [2, 5]
+    np.testing.assert_array_equal(bodies[5]["frame"], np.arange(1, 9))
+    np.testing.assert_allclose(bodies[5]["position"][:, 0], 0.1 * np.arange(1, 9), atol=1e-6)
+    assert bodies[5]["tracked"].all() and np.all(np.diff(bodies[5]["received"]) >= 0)
+    assert len(markers) == 8 and markers[0][2].shape == (1, 3)
+
+
+def test_a_frame_carries_motives_timestamp():
+    frame = natnet.parse(natnet.frame_packet(3, timestamp=12.345))
+    assert frame.timestamp == pytest.approx(12.345)
+
+
 def test_born_place_alignment_matches_robojudo():
     """The same frame RoboJuDo's TransformAlignment(yaw_only=True, xy_only=True) gives."""
     scipy_rotation = pytest.importorskip("scipy.spatial.transform").Rotation

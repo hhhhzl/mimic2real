@@ -49,6 +49,7 @@ class Frame:
     bodies: list = field(default_factory=list)  # Body
     markers: np.ndarray = field(default_factory=lambda: np.zeros((0, 3)))  # [N, 3]
     latency: float = 0.0  # s, camera mid-exposure to leaving Motive
+    timestamp: float = float("nan")  # s, Motive's own clock for this frame
 
 
 CONNECT, SERVER_INFO, FRAME_OF_DATA, KEEP_ALIVE = 0, 1, 7, 10
@@ -146,6 +147,8 @@ def parse(data, frequency=None):
     frame.markers = np.array(loose, dtype=np.float64).reshape(-1, 3)
     _, _, offset = _section(data, offset)  # force plates
     _, _, offset = _section(data, offset)  # devices
+    if offset + 16 <= len(data):  # timecode, subframe, then the timestamp
+        frame.timestamp = struct.unpack_from("<d", data, offset + 8)[0]
     if frequency and offset + 40 <= len(data):
         # timecode, subframe, timestamp, then mid-exposure, received, transmit
         exposure, _, transmit = struct.unpack_from("<QQQ", data, offset + 16)
@@ -357,6 +360,38 @@ class RawLog:
                 yield received, packet
 
 
+def raw_log_bodies(path):
+    """``(bodies, markers)`` of a raw log. ``bodies``: Streaming ID -> arrays over the frames
+    that carried that rigid body: ``received`` (s, the poller's clock: ``time.monotonic`` in the
+    robot program, as the tick record's ``*_mono_ns``), ``frame`` (Motive's frame number),
+    ``position`` [N, 3] m, ``quaternion`` [N, 4] wxyz, ``tracked`` [N]. ``markers``: the loose
+    (unlabeled) markers of each frame that had any, as (received, frame, [M, 3]) tuples."""
+    rows, markers = {}, []
+    for received, packet in RawLog.read(path):
+        try:
+            frame = parse(packet)
+        except (NatNetError, struct.error):
+            continue
+        if frame is None:
+            continue
+        for body in frame.bodies:
+            rows.setdefault(body.id, []).append((received, frame.number, body.position, body.quaternion,
+                                                 body.tracked))
+        if len(frame.markers):
+            markers.append((received, frame.number, frame.markers))
+    bodies = {}
+    for id_, entries in sorted(rows.items()):
+        received, number, position, quaternion, tracked = zip(*entries, strict=True)
+        bodies[id_] = {
+            "received": np.array(received, dtype=np.float64),
+            "frame": np.array(number, dtype=np.int64),
+            "position": np.array(position, dtype=np.float64).reshape(-1, 3),
+            "quaternion": np.array(quaternion, dtype=np.float64).reshape(-1, 4),
+            "tracked": np.array(tracked, dtype=bool),
+        }
+    return bodies, markers
+
+
 def _drain(sock):
     while True:
         try:
@@ -373,10 +408,11 @@ def _encode_section(count, payload):
     return struct.pack("<ii", count, len(payload)) + payload
 
 
-def frame_packet(number, bodies=(), markers=(), *, exposure=0, transmit=0):
+def frame_packet(number, bodies=(), markers=(), *, exposure=0, transmit=0, timestamp=0.0):
     """A NatNet 4.1 frame of data, as Motive sends it. ``bodies``: ``Body``s;
     ``markers``: loose points (sent as unlabeled labeled-markers); ``exposure``,
-    ``transmit``: Motive's clock ticks of mid-exposure and transmit."""
+    ``transmit``: Motive's clock ticks of mid-exposure and transmit; ``timestamp``:
+    Motive's frame time (s)."""
     data = struct.pack("<i", number)
     data += _encode_section(0, b"")  # marker sets
     data += _encode_section(0, b"")  # legacy unlabeled markers
@@ -405,7 +441,7 @@ def frame_packet(number, bodies=(), markers=(), *, exposure=0, transmit=0):
     data += _encode_section(0, b"") + _encode_section(0, b"")  # force plates, devices
     # timecode, subframe, timestamp (s), mid-exposure, received, transmit, then precision
     # timestamps and the parameters
-    data += struct.pack("<IIdQQQIIh", 0, 0, 0.0, exposure, exposure, transmit, 0, 0, 0)
+    data += struct.pack("<IIdQQQIIh", 0, 0, float(timestamp), exposure, exposure, transmit, 0, 0, 0)
     return struct.pack("<HH", FRAME_OF_DATA, len(data) & 0xFFFF) + data
 
 

@@ -3,8 +3,11 @@ before a run with ``tools/run_robot.py --mocap-body``.
 
 Once a second it prints the frame rate, frames Motive skipped, the latency Motive reports,
 and the pelvis estimate (position in Motive's frame, yaw, speed) from the same code the
-robot run uses, here without the IMU. At the end (``--seconds``, or Ctrl-C) it prints the
-counts and what to check, and with ``--raw`` keeps every packet for an offline look.
+robot run uses, here without the IMU. Below it, one line for each other rigid body in the
+stream (the balls): frames per second that carried it and how many had it tracked, its
+position, its speed between its last two tracked frames, and its peak speed in that second.
+At the end (``--seconds``, or Ctrl-C) it prints the counts and what to check, and with
+``--raw`` keeps every packet for an offline look (``natnet.raw_log_bodies`` reads it).
 
 Usage (deployment environment, or any Python with numpy):
   .venv-deploy/bin/python tools/watch_mocap.py --body 1 --server <Motive's address> [--seconds 30]
@@ -53,6 +56,7 @@ def main():
     odometry = MocapOdometry(settings, source=source)
     start = time.monotonic()
     last_frames, last_print = 0, start
+    last_other = {}  # id -> (frames, tracked) at the previous line
     try:
         while not args.seconds or time.monotonic() - start < args.seconds:
             time.sleep(0.05)
@@ -74,6 +78,13 @@ def main():
                 if odometry.other_bodies:
                     line += f" (other rigid bodies: {sorted(odometry.other_bodies)})"
             print(line, flush=True)
+            for id_, other in sorted(odometry.others.items()):
+                frames, tracked = last_other.get(id_, (0, 0))
+                last_other[id_] = (other.frames, other.tracked)
+                p = other.position
+                print(f"         body {id_:>3}: {other.frames - frames:4d} fps, {other.tracked - tracked:4d} tracked"
+                      f"  at {p[0]:+.3f} {p[1]:+.3f} {p[2]:+.3f} m  speed {other.speed:5.2f} m/s"
+                      f"  peak {other.take_peak():5.2f} m/s", flush=True)
     except KeyboardInterrupt:
         pass
     finally:
