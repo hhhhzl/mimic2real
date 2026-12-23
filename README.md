@@ -257,6 +257,7 @@ and every measurement are in [docs/results.md](docs/results.md).
 |---|---|
 | [docs/training.md](docs/training.md) | resume, evaluate, memory and time on a Mac, several GPUs, differences from the official SuperMimic |
 | [docs/deployment.md](docs/deployment.md) | robot checklist, motion capture, macOS changes, the simulated robot |
+| [docs/first-robot-session.md](docs/first-robot-session.md) | the first session's steps: composite motions with the released and the official policies, motion capture |
 | [docs/results.md](docs/results.md) | robot log by log, sim-to-real gap, reference measurements |
 | [docs/development.md](docs/development.md) | repository layout, all tools, upstream versions and patches |
 | [docs/plan.md](docs/plan.md) | plan for more policies, trainers and robots |

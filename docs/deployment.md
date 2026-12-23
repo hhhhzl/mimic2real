@@ -3,7 +3,8 @@
 The robot commands are in the [README](../README.md#3-sim2real). This page has the checklist to go
 through first, motion capture, the official SuperMimic policy that reads the pelvis position, the
 simulation check to run before it goes on the robot, what was changed to control the robot from
-macOS, and how the simulated robot works.
+macOS, and how the simulated robot works. The steps of the first session with the composite motions
+are in [first-robot-session.md](first-robot-session.md).
 
 ## Before running on the robot
 
@@ -186,7 +187,8 @@ ten 50 Hz rows) plus a 670-D goal: for the reference frames t, t+5, ..., t+45, t
 velocities, and the reference pelvis position and orientation in the robot's pelvis frame. That
 position and orientation come from the pelvis pose, so on the robot they need motion capture.
 `mimic2real/deploy/official_supermimic.py` builds the observation and the goal and runs the exported
-network with torch on the CPU (about 8 ms a tick on one thread). `official_supermimic_policy.py` is the
+network with ONNX Runtime on the CPU as one call (about 3 ms a tick on one thread; run op by op
+with torch, the robot program's busy DDS thread made it 15–140 ms). `official_supermimic_policy.py` is the
 RoboJuDo policy around it.
 
 **The policy files.** Copy the export folder (`policy_manifest.json`, `policy_weights.npz`,
