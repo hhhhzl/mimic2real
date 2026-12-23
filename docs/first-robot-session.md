@@ -1,114 +1,104 @@
-# First robot session: composite motions with three policies
+# 第一次上机：三个策略跑组合动作
 
-The robot plays one set of composite reference motions with three policies, while motion
-capture tracks its pelvis:
+机器人用三个策略分别跑同一组组合参考动作，同时动捕跟踪它的骨盆：
 
-| policy | config | reads the pelvis position |
+| 策略 | 配置 | 读骨盆位置 |
 |---|---|---|
-| the released supermimic_mjlab checkpoint | `g1_supermimic_motion_real` | no |
-| the official SuperMimic actor with the root-position goal, 100k training iterations | `g1_official_supermimic_motion_real` | yes, from motion capture |
-| the same actor after 50k iterations | `g1_official_supermimic_motion_real` | yes |
+| 发布的 supermimic_mjlab 权重 | `g1_supermimic_motion_real` | 不读 |
+| 带根部位置目标的官方 SuperMimic 策略，训练 10 万次 | `g1_official_supermimic_motion_real` | 读，来自动捕 |
+| 同一个策略，训练 5 万次 | `g1_official_supermimic_motion_real` | 读 |
 
-The session answers two questions: how the three track the composites on the robot, and
-what the motion capture really gives (noise, latency, occlusions, the rigid body's offset
-from the pelvis). The next training run takes its position-error ranges from these
-measurements.
+这次上机回答两个问题：三个策略在真机上跟组合动作跟得怎样；动捕实际给出什么（噪声、延迟、
+遮挡、刚体相对骨盆的偏移）。下一次训练的位置误差范围取自这些测量。
 
-The robot program runs on the robot's own computer (the G1's Jetson Orin), and everything is
-driven from the GPU server over the robot's WiFi with `tools/robot_remote.py`. That tool copies
-the code and files there, starts and stops the program, and pulls the records back. Commands
-below run on the server from the repository root. The remote's buttons are in
-[deployment.md](deployment.md#remote-buttons-of-run_robotpy). The Ethernet flow from a Mac in
-the [README](../README.md#run-on-the-robot) still works.
+机器人程序跑在机器人自己的电脑（G1 的 Jetson Orin）上，所有操作都在 GPU 服务器上通过机器人
+的 WiFi 用 `tools/robot_remote.py` 完成：把代码和文件拷过去、启动和停止程序、把记录拉回来。
+下面的命令都在服务器上、在仓库根目录执行。遥控器按键见
+[deployment.md](deployment.md#remote-buttons-of-run_robotpy)。从 Mac 走网线的流程（见
+[README](../README.md#run-on-the-robot)）仍然可用。
 
-## Safety
+## 安全
 
-- The remote is the emergency stop. Someone holds it whenever the robot moves. B (damping) works
-  whatever the network does, because the program runs on the robot itself.
-- New policies run with the robot hanging on the gantry.
-- The program runs in a tmux session on the robot, so a dropped SSH or WiFi connection does not
-  end it.
-- `robot_remote.py stop` sends SIGINT. `run_robot.py` then damps the robot, holds the damping
-  2 s and exits; SIGTERM and SIGHUP do the same. Nothing in this flow kills the program. If stop
-  times out, press B. Never `kill -9` it: the robot would stop getting commands mid-motion.
-- Starting and stopping over the network is not an emergency stop.
+- 遥控器就是急停。机器人动的时候必须有人拿着遥控器。程序跑在机器人上，所以不管网络怎样，
+  B 键（阻尼）都有效。
+- 新策略吊在龙门架上测。
+- 程序在机器人上的 tmux 会话里运行，SSH 或 WiFi 断了程序也不退出。
+- `robot_remote.py stop` 发 SIGINT，`run_robot.py` 先让机器人进阻尼，保持 2 秒，再退出；
+  SIGTERM 和 SIGHUP 也一样。这套流程里没有任何一步会杀进程。stop 超时就按 B。绝不要
+  `kill -9`：机器人会在动作中途突然收不到指令。
+- 通过网络启停不是急停。
 
-## What the simulation predicts
+## 仿真的预测
 
-`tools/sim_check.py` played eleven of these composites (three seeds, up to 30 s each) in
-RoboJuDo's MuJoCo under robot-like disturbances ([deployment.md](deployment.md#simulation-check)).
-Falls out of 33 episodes, and the farthest the pelvis ended from the reference:
+`tools/sim_check.py` 在 RoboJuDo 的 MuJoCo 里、加上接近真机的扰动，跑了其中 11 个组合动作
+（3 个种子，每段最长 30 秒，[deployment.md](deployment.md#simulation-check)）。33 段里的摔倒数，
+以及结束时骨盆离参考最远的距离：
 
-| condition | falls 50k / 100k / released | farthest end (m) 50k / 100k / released |
+| 条件 | 摔倒 5 万 / 10 万 / 发布 | 最远结束距离（m）5 万 / 10 万 / 发布 |
 |---|---|---|
-| nominal | 0 / 0 / 0 | 2.65 / 1.07 / 1.47 |
-| realistic (sensor noise, 15 ms latency, gain errors, motion capture) | 0 / 0 / 1 | 3.40 / 4.84 / 2.84 |
-| harsh motion capture only (3 mm, 30 ms, 3 cm and 3° calibration error, a 1 s occlusion) | 6 / 16 / 0 | 6.55 / 5.58 / 1.47 |
+| 无扰动 | 0 / 0 / 0 | 2.65 / 1.07 / 1.47 |
+| 接近真机（传感器噪声、15 ms 延迟、增益误差、动捕） | 0 / 0 / 1 | 3.40 / 4.84 / 2.84 |
+| 只加苛刻的动捕误差（3 mm、30 ms、3 cm 和 3° 标定误差、一次 1 秒遮挡） | 6 / 16 / 0 | 6.55 / 5.58 / 1.47 |
 
-- The official actor tracks joints better than the released checkpoint in every condition,
-  and in most episodes it ends within a few centimetres of the reference, where the released
-  checkpoint ends 0.1–1.5 m off.
-- It can walk away: after a dodge, when the reference steps back to its start, it may fall into
-  a forward walk and not stop, 2–6 m in 30 s. Its training rewards the pelvis position only
-  within about 0.6 m.
-- It falls when the motion-capture pose is held through a long occlusion: the goal is then
-  computed from a stale position.
+- 官方策略在每种条件下关节都跟得比发布权重好；多数情况下结束时离参考只有几厘米，发布权重则
+  偏 0.1–1.5 m。
+- 它会走远：躲闪之后参考退回起点时，它可能变成向前走、停不下来，30 秒走 2–6 m。它的训练只在
+  约 0.6 m 以内奖励骨盆位置。
+- 长时间遮挡、动捕位姿一直停在旧值时它会摔：目标是按过时的位置算的。
 
-So the official actor runs only on the gantry, with `--mocap-stop-on-loss`, and with the
-rigid body's offset measured (step 3).
+所以官方策略只吊着跑，加 `--mocap-stop-on-loss`，并且先量好刚体偏移（第 3 步）。
 
-## Files
+## 文件
 
-On the GPU server, after training:
+训练完后在 GPU 服务器上：
 
-| what | where | goes to (in the robot's checkout) |
+| 内容 | 位置 | 拷到（机器人上的仓库里） |
 |---|---|---|
-| 50k export | `<outputs>/onboard_sensors/001/portable_policy/` | `policies/official_supermimic_50k/` |
-| 100k export | `<outputs>/onboard_sensors/002/portable_policy/` | `policies/official_supermimic_100k/` |
-| composite motions | `<outputs>/robot_motions/first_session/` | `data/motions/first_session/` |
+| 5 万次导出 | `<outputs>/onboard_sensors/001/portable_policy/` | `policies/official_supermimic_50k/` |
+| 10 万次导出 | `<outputs>/onboard_sensors/002/portable_policy/` | `policies/official_supermimic_100k/` |
+| 组合动作 | `<outputs>/robot_motions/first_session/` | `data/motions/first_session/` |
 
-Each export holds `policy_manifest.json`, `policy_weights.npz` (about 45 MB) and
-`native_policy_oracle.npz`. Loading checks the weights' SHA-256 and that the network gives the
-trainer's recorded actions (`native_policy_oracle.npz`), so a damaged copy stops at once.
-`policies/` and `data/` are not tracked.
+每份导出有 `policy_manifest.json`、`policy_weights.npz`（约 45 MB）和
+`native_policy_oracle.npz`。加载时检查权重的 SHA-256，并检查网络输出和训练端记录的动作
+（`native_policy_oracle.npz`）一致，拷坏的文件当场就会报错。`policies/` 和 `data/` 不进 git。
 
-The composite folder holds 15 `.npz` motions and `index.json` (each file's SHA-256, segments,
-event frames and kinematic checks). Copy the whole folder. Every motion starts at RoboJuDo's
-default pose (Y puts the robot there, X starts tracking frame 0 with no blend), holds it 1 s,
-blends to the start pose in 2 s, and ends holding its last frame.
+组合动作文件夹里有 15 个 `.npz` 动作和 `index.json`（每个文件的 SHA-256、分段、事件帧和运动学
+检查），整个文件夹一起拷。每个动作都从 RoboJuDo 的默认姿态开始（Y 让机器人到这个姿态，X 从第
+0 帧开始跟、不做过渡），保持 1 秒，2 秒过渡到起始姿态，最后停在最后一帧。
 
-| group | motions |
+| 组 | 动作 |
 |---|---|
-| hold | `stand_home` |
-| one program from standing | `stand_duck_shallow`, `stand_retreat`, `stand_side_right`, `stand_side_left` |
-| phase rate | `stand_side_left_rate_1.2`, `stand_side_left_rate_1.6` (`_1.0` equals `stand_side_left`) |
-| joint residual edits | `stand_side_left_joint_edit_0.05`, `stand_side_left_joint_edit_0.10` |
-| switch to another program halfway | `stand_retreat_then_duck_shallow`, `stand_side_left_then_side_right` |
-| a program inside a walk, then the walk resumes | `walk_duck_shallow`, `walk_side_left` |
-| simulation only | `stand_duck_deep`: its left knee reaches 123 % of the speed limit |
+| 保持 | `stand_home` |
+| 站姿下做一个程序 | `stand_duck_shallow`、`stand_retreat`、`stand_side_right`、`stand_side_left` |
+| 相位速率 | `stand_side_left_rate_1.2`、`stand_side_left_rate_1.6`（`_1.0` 就是 `stand_side_left`） |
+| 关节残差编辑 | `stand_side_left_joint_edit_0.05`、`stand_side_left_joint_edit_0.10` |
+| 中途换成另一个程序 | `stand_retreat_then_duck_shallow`、`stand_side_left_then_side_right` |
+| 走路中插入一个程序，然后接着走 | `walk_duck_shallow`、`walk_side_left` |
+| 只在仿真里跑 | `stand_duck_deep`：左膝速度达到限值的 123 % |
 
-## 0. Before the session, on the server
+## 0. 上机前，在服务器上
 
-1. Log in to the robot with a key, once (it asks for the robot's password one time):
+1. 用钥匙登录机器人，只需做一次（会问一次机器人密码）：
 
    ```bash
-   ssh-copy-id unitree@<robot address>
+   ssh-copy-id unitree@<机器人地址>
    ```
 
-   Then, in every shell:
+   服务器上开两个终端：终端 A 下命令，终端 B 看程序输出。每个终端都先执行：
 
    ```bash
-   export MIMIC2REAL_ROBOT=unitree@<robot address>
-   export MIMIC2REAL_ROBOT_DIR=<our folder>/mimic2real   # the checkout on the robot, under its home folder
+   ssh <用户>@<服务器地址>
+   cd <服务器上的 mimic2real 仓库>
+   export MIMIC2REAL_ROBOT=unitree@<机器人地址>
+   export MIMIC2REAL_ROBOT_DIR=<我们的文件夹>/mimic2real   # 机器人上的仓库，相对它的家目录
    R="python3 tools/robot_remote.py"
-   OUTPUTS=<outputs folder on the server>
+   OUTPUTS=<服务器上的训练输出文件夹>
    ```
 
-   The robot is shared: keep everything of ours in one folder there. The robot needs tmux
-   (`sudo apt install tmux`); `start` refuses without it, since the program would then end with
-   the SSH connection.
+   机器人是多人共用的：我们的东西都放在它上面的一个文件夹里。机器人需要 tmux
+   （`sudo apt install tmux`）；没有 tmux 时 `start` 会拒绝启动，因为程序会跟着 SSH 一起退出。
 
-2. The upstream code the robot needs, once (the patch is the CRC speed-up of the Unitree SDK):
+2. 机器人需要的上游代码，只需做一次（补丁是 Unitree SDK 的 CRC 提速）：
 
    ```bash
    git submodule update --init --checkout third_party/RoboJuDo-Plus third_party/unitree_sdk2_python third_party/supermimic_mjlab
@@ -117,25 +107,23 @@ blends to the start pose in 2 s, and ends holding its last frame.
    git -C third_party/unitree_sdk2_python apply "$PWD/patches/unitree_sdk2_python-macos.patch"
    ```
 
-3. Copy the code and build the robot's environment:
+3. 拷代码、在机器人上搭环境：
 
    ```bash
    $R push-code
    $R shell -- bash tools/install_robot_env.sh
    ```
 
-   `push-code` copies this checkout's files (tracked, and new ones git does not ignore) plus the
-   robot's share of `third_party/` (RoboJuDo-Plus's code and G1 model, the patched SDK, the
-   CycloneDDS source and the released checkpoint), about 110 MB, into that folder on the robot.
-   It also writes the commits it
-   copied to `DEPLOYED` there. Run it again after every code change.
-   `tools/install_robot_env.sh` needs internet on the robot and no sudo. It builds CycloneDDS,
-   then `.venv-deploy` with Python 3.12 and `tools/robot_requirements.txt` (torch from PyTorch's
-   CPU index), and ends by printing `imports ok`; about 1.5 GB in all. uv, its Python and its cache
-   stay inside the checkout too (`.uv/`), so deleting the folder removes everything. Run it again
-   only when the requirements change or after moving the folder.
+   `push-code` 把本仓库的文件（git 跟踪的，以及 git 不忽略的新文件）和机器人需要的那部分
+   `third_party/`（RoboJuDo-Plus 的代码和 G1 模型、打过补丁的 SDK、CycloneDDS 源码、发布的
+   权重）拷到机器人上的那个文件夹，约 110 MB，并把拷的是哪些提交写进那里的 `DEPLOYED`。每次
+   改代码后重新跑一次。
+   `tools/install_robot_env.sh` 需要机器人能上网，不用 sudo。它先编译 CycloneDDS，再建
+   `.venv-deploy`（Python 3.12 加 `tools/robot_requirements.txt`，torch 用 PyTorch 的 CPU
+   版），最后打印 `imports ok`；总共约 1.5 GB。uv、它装的 Python 和下载缓存也都在仓库里
+   （`.uv/`），删掉这个文件夹就全部清掉。只有依赖变了或文件夹挪了位置才需要重跑。
 
-4. Copy the policies and the motions:
+4. 拷策略和动作：
 
    ```bash
    $R push $OUTPUTS/onboard_sensors/001/portable_policy policies/official_supermimic_50k
@@ -143,106 +131,150 @@ blends to the start pose in 2 s, and ends holding its last frame.
    $R push $OUTPUTS/robot_motions/first_session data/motions/first_session
    ```
 
-5. Time the official actor on the robot's computer:
+5. 在机器人的电脑上给官方策略计时：
 
    ```bash
    $R shell -- .venv-deploy/bin/python tools/time_official_actor.py policies/official_supermimic_100k
    ```
 
-   Loading checks the copy against the trainer's actions. The control loop runs at 50 Hz, so the
-   call must stay far below 20 ms, also at the 99th percentile. On the G1's Orin both exports
-   take 4.0 ms (99th percentile 4.1 ms, the slowest of 2,000 calls 4.5 ms). The first run in
-   step 3 records every tick's timing too.
+   加载时会和训练端的动作比对。控制循环是 50 Hz，所以一次推理必须远低于 20 ms，99 分位也
+   一样。在 G1 的 Orin 上两份导出都是 4.0 ms（99 分位 4.1 ms，2000 次里最慢 4.5 ms）。第 3 步
+   的第一次运行也会记录每一拍的耗时。
 
-## 1. Motion capture, robot still
+## 1. 动捕（机器人不动）
 
-1. In Motive, put three or more markers on a rigid part of the pelvis, not in a line, at
-   distances that all differ. Stand the robot straight facing Motive's +x, select the markers,
-   right-click → Create Rigid Body, and note its Streaming ID. Streaming on, Up Axis Z, meters,
-   Rigid Bodies on.
-2. Send Motive's stream to the robot. On a machine on Motive's network (Motive's own PC works),
-   run the relay, a single standard-library file
-   ([deployment.md](deployment.md#motion-capture)):
+1. **在 Motive 里建刚体。**
+   - 在骨盆的刚性部位贴 3 个以上标记点：不要共线，两两距离各不相同。
+   - 机器人站直、面朝 Motive 的 +x，选中这些点，右键 Create Rigid Body，记下 Streaming ID
+     （下面写作 `<ID>`）。
+   - Streaming 面板：打开 Broadcast Frame Data 和 Rigid Bodies，Up Axis 选 Z，单位米。记下
+     Local Interface 的地址（Motive 发数据的网口）。
+
+2. **在动捕机上开转发。** `tools/natnet_relay.py` 只用标准库，单独一个文件
+   （[deployment.md](deployment.md#motion-capture)）。先确认动捕机能连到机器人：
+   `ping <机器人 WiFi 的 IP>`。然后：
 
    ```bash
-   python natnet_relay.py --motive <Motive's address> --to <robot address>:1511
+   python natnet_relay.py --motive <Motive 的 Local Interface 地址> --to <机器人 WiFi 的 IP>:1511
    ```
 
-3. Check the stream on the robot:
+   - 转发跑在 Motive 那台电脑上、Local Interface 选的是 loopback 时，地址填 `127.0.0.1`。
+   - Motive 的 Transmission Type 是 Multicast 时，再加 `--multicast`。
+   - `--to` 用 IP：动捕机不一定解析得了机器人的主机名。
+   - 它每 5 秒打印一次转发了多少包、Motive 跳了多少帧。整个上机过程都让它开着，每次运行都靠
+     它送数据。
+
+3. **在机器人上看动捕数据**（终端 A）：
 
    ```bash
    $R shell -- .venv-deploy/bin/python tools/watch_mocap.py --body <ID> --relayed --seconds 20
    ```
 
-   The frame rate is steady, few skipped frames, and the yaw reads about 0 facing +x. Compare
-   the frames it misses with the relay's own report: the difference is what the WiFi loses.
-4. Measure with a tape the pelvis centre's offset from the rigid body's origin (the markers'
-   centre): X forward, Y left, in metres. Z comes from the first run.
+   每秒一行，看这几项：
+   - `fps` 稳定，接近 Motive 的帧率；
+   - `skipped` 很少。和转发报告的跳帧数比，差值就是 WiFi 上丢的；
+   - `pelvis x y z` 和 `yaw`：面朝 +x 时 yaw 约为 0；
+   - `age`：从 Motive 到机器人的延迟；
+   - 最后的 JSON 里 `problems` 为空。
 
-## 2. The robot on the gantry
+   出问题时：显示 `no tracked pose (other rigid bodies: [...])` 是 ID 填错了；fps 为 0 是数据
+   没到机器人，依次看转发的计数、ping、Motive 是否在发。它 20 秒后自己退出。它和机器人程序
+   用同一个端口，必须等它退出后再 `start`。
+
+4. **用卷尺量偏移：** 骨盆中心相对刚体原点（标记点的中心）的位置，X 向前、Y 向左，单位米，
+   下面写作 `<X> <Y>`。Z 由第一次运行得出（第 3 步）。
+
+## 2. 机器人吊在龙门架上
 
 ```bash
 $R shell -- .venv-deploy/bin/python tools/watch_robot_state.py --interface eth0 --seconds 20
 ```
 
-Check the message rate, gaps, motor temperatures and joints at their limits. This G1 publishes
-LowState at 1 kHz; about 5 % of the messages arrive twice with the same tick (counted under
-`tick_step` "other"), which does no harm: the program reads the latest state. `eth0` is the
-Orin's interface to the robot's internal network, the configs' default; `$R shell -- ip -br addr`
-lists the interfaces if it differs (then pass `--net-if` below).
+这一步只读，不发任何指令。看消息频率、间隔、电机温度、有没有关节顶在限位。这台 G1 的
+LowState 是 1 kHz，约 5 % 的消息会以同一个 tick 收到两次（算在 `tick_step` 的 "other" 里），
+没有影响：程序只用最新的状态。`eth0` 是 Orin 连机器人内网的网口，也是配置的默认值；不一样时
+用 `$R shell -- ip -br addr` 查，下面再加 `--net-if`。
 
-## 3. The released checkpoint (its first run also measures the mount height)
+## 3. 发布权重（第一次运行顺便测刚体的安装高度）
 
-Mark the start position on the floor with tape. Floor space: 1.5 m around the standing motions;
-5 m ahead and 1 m to each side for the walks.
+1. **安全。** 机器人吊在龙门架上，一个人一直拿着遥控器（B = 阻尼）。起始位置在地上贴胶带。
+   场地：站姿动作周围留 1.5 m；走路动作前方 5 m、两侧各 1 m。
 
-```bash
-$R start --label released-stand_home -- -c g1_supermimic_motion_real \
-  --motion data/motions/first_session/stand_home.npz \
-  --mocap-body <ID> --mocap-relayed --mocap-mount <X> <Y> 0
-```
+2. **启动**（终端 A）：
 
-`start` asks before it starts the program, which releases the robot's own motion service: the
-joints go limp. Then on the remote: Y (default pose), X once it is reached (tracking), B
-(damping) after the motion ends, L1+R1+A (exit). From the server, `$R stop` ends the program at
-any point (damping first), `$R status` and `$R log --follow` show its console, and `$R attach`
-opens the tmux session (detach with Ctrl+B, then D). Only one program runs at a time: `start`
-refuses while the session exists. Each run writes its per-tick record to
-`outputs/robot_logs/<UTC time>_<config>/` and its console to `outputs/robot_runs/` on the robot;
-`$R pull` copies both into the same folders here.
+   ```bash
+   $R start --label released-stand_home -- -c g1_supermimic_motion_real \
+     --motion data/motions/first_session/stand_home.npz \
+     --mocap-body <ID> --mocap-relayed --mocap-mount <X> <Y> 0
+   ```
 
-The mount height: in `stand_home` the reference pelvis stands at 0.773 m from frame 200 to 600.
-With Z = 0 the record holds the rigid body's height, so after `$R pull`, with any environment
-that has numpy and this repository:
+   它会问 `Start? [y/N]`，输入 `y`。程序一启动就接管 Unitree 自己的控制，关节会软下来，所以
+   这时机器人必须吊着。启动后打印 `running as pid ...` 和最后几行日志；如果显示
+   `NOT running`，用 `$R log --lines 60` 看报错。
 
-```bash
-.venv/bin/python - outputs/robot_logs/<that run's folder> <<'EOF'
-import sys
-import numpy as np
-from mimic2real.deploy.tick_recorder import load_record
-r = load_record(sys.argv[1])
-ok = (r["odom_source"] == 6) & (r["ref_frame"] >= 200) & (r["ref_frame"] < 600)
-print("mount Z =", round(0.773 - float(np.median(r["mocap_pos"][ok, 2])), 3))
-EOF
-```
+3. **看输出**（终端 B）：
 
-From here on every run passes `--mocap-mount <X> <Y> <Z>`. The official actor's goal uses the
-pelvis height directly, and with the rigid body 10 cm above the pelvis a 20° lean moves the
-tracked point 3 cm sideways unless Z is right.
+   ```bash
+   $R log --follow
+   ```
 
-Then play the motions in this order, with the same command, `--motion` and `--label` changed:
+   在这里按 Ctrl+C 只是不看了，不影响程序。等日志出现 `ready in PASSIVE_DEFAULT`。
 
-1. `stand_home`
-2. `stand_duck_shallow`, `stand_retreat`, `stand_side_right`, `stand_side_left`
-3. `stand_side_left_rate_1.2`, `stand_side_left_rate_1.6`
-4. `stand_side_left_joint_edit_0.05`, `stand_side_left_joint_edit_0.10`
-5. `stand_retreat_then_duck_shallow`, `stand_side_left_then_side_right`
-6. `walk_duck_shallow`, `walk_side_left`
+4. **遥控器按 Y：** 机器人慢慢转到默认姿态。日志先出现 `PASSIVE_DEFAULT -> JOINT_DEFAULT`，
+   再出现 `JOINT_DEFAULT interpolation complete`。
 
-The released checkpoint does not read the position, so it is expected to end away from the tape:
-in simulation 0.1–1.5 m.
+5. **放到地上：** 把机器人放下来，双脚平踩在胶带位置；绳子不摘，留一点松量。
 
-## 4. The official actor: 100k, then 50k, on the gantry only
+6. **遥控器按 X：** 开始跟踪动作。`stand_home` 共 14 秒：默认姿态 1 秒、过渡 2 秒、保持站姿
+   10 秒、收尾 1 秒，之后停在最后一帧。
+
+7. **结束：** 14 秒后按 B 进阻尼，机器人变软，由龙门架接住；再按 L1+R1+A，程序退出，tmux
+   会话也结束。也可以在终端 A 执行 `$R stop`（先阻尼再退出）。过程中任何时候看着不对，直接
+   按 B。
+
+8. **拉回记录**（终端 A）：
+
+   ```bash
+   $R status        # 应显示 run_robot.py is not running
+   $R pull          # 记录拉到服务器的 outputs/robot_logs/ 和 outputs/robot_runs/
+   ```
+
+   每次运行都在机器人上写一份逐拍记录 `outputs/robot_logs/<UTC 时间>_<配置>/` 和一份控制台日志
+   `outputs/robot_runs/<时间>-<label>.log`，`$R pull` 把两者拷到服务器上的同名文件夹。
+
+9. **算刚体的安装高度 Z。** `stand_home` 第 200 到 600 帧参考骨盆高 0.773 m。Z 填 0 时记录里
+   就是刚体的高度。用任何装了 numpy、能导入本仓库的 Python 环境（例如 `.venv/bin/python`）：
+
+   ```bash
+   F=outputs/robot_logs/$(ls -t outputs/robot_logs | head -1)
+   .venv/bin/python - $F <<'EOF'
+   import sys
+   import numpy as np
+   from mimic2real.deploy.tick_recorder import load_record
+   r = load_record(sys.argv[1])
+   ok = (r["odom_source"] == 6) & (r["ref_frame"] >= 200) & (r["ref_frame"] < 600)
+   print("ticks used:", int(ok.sum()), " mount Z =", round(0.773 - float(np.median(r["mocap_pos"][ok, 2])), 3))
+   EOF
+   ```
+
+   `ticks used` 应该在 400 左右；是 0 说明保持站姿那段时间动捕位姿没有及时到达。之后每次运行
+   都带 `--mocap-mount <X> <Y> <Z>`。官方策略的目标直接用骨盆高度；刚体在骨盆上方 10 cm 时，
+   Z 不对的话，身体倾斜 20° 会让跟踪点横向偏 3 cm。
+
+10. **其余动作。** 同一条命令，只改 `--motion` 和 `--label`，按这个顺序：
+    1. `stand_home`
+    2. `stand_duck_shallow`、`stand_retreat`、`stand_side_right`、`stand_side_left`
+    3. `stand_side_left_rate_1.2`、`stand_side_left_rate_1.6`
+    4. `stand_side_left_joint_edit_0.05`、`stand_side_left_joint_edit_0.10`
+    5. `stand_retreat_then_duck_shallow`、`stand_side_left_then_side_right`
+    6. `walk_duck_shallow`、`walk_side_left`
+
+    发布权重不读位置，结束时离胶带有距离是正常的：仿真里是 0.1–1.5 m。
+
+**其他用法：** `$R attach` 进 tmux 看程序实时输出。在 attach 里按 Ctrl+C 会让程序先阻尼再
+退出；只想离开就先按 Ctrl+B 再按 D。同一时间只能跑一个程序，会话还在时 `start` 会拒绝。
+
+## 4. 官方策略：先 10 万次，再 5 万次，只吊着跑
 
 ```bash
 $R start --label 100k-<motion> -- -c g1_official_supermimic_motion_real \
@@ -250,30 +282,25 @@ $R start --label 100k-<motion> -- -c g1_official_supermimic_motion_real \
   --mocap-body <ID> --mocap-relayed --mocap-mount <X> <Y> <Z> --mocap-stop-on-loss
 ```
 
-- The program does not start without `--mocap-body`, and the policy stops if a tick comes without
-  the motion-capture pose. With `--mocap-stop-on-loss`, 0.1 s without a tracked pose damps the
-  robot; in simulation both exports fall when a lost pose is held instead.
-- Order: `stand_home`, `stand_side_right`, `stand_side_left`, `stand_duck_shallow`,
-  `stand_retreat` (the one that walks away most often in simulation),
-  `stand_side_left_then_side_right`, then the rates and the edits. The walks only after the
-  standing motions come back to the tape.
-- Press B when the reference has stopped (the hold after a program) and the robot keeps stepping
-  away, more than 0.5 m from the tape: that is the walk-away seen in simulation. If the log says
-  `Odometry has no fresh pose`, check the markers before the next run.
-- Expected from simulation: the standing motions end within a few centimetres of the tape.
-- Repeat with `--policy-dir policies/official_supermimic_50k` and `50k` in the label.
+- 没有 `--mocap-body` 程序不启动；某一拍没有动捕位姿，策略就停。加了 `--mocap-stop-on-loss`
+  后，0.1 秒收不到跟踪位姿就让机器人进阻尼；仿真里两份导出在位姿停在旧值时都会摔。
+- 顺序：`stand_home`、`stand_side_right`、`stand_side_left`、`stand_duck_shallow`、
+  `stand_retreat`（仿真里最常走远的一个）、`stand_side_left_then_side_right`，然后是速率和编辑。
+  站姿动作都能回到胶带位置后，再跑走路的。
+- 参考已经停下（程序之后的保持段），机器人还在往外迈步、离胶带超过 0.5 m 时按 B：这就是仿真
+  里看到的走远。日志出现 `Odometry has no fresh pose` 时，下一次运行前先检查标记点。
+- 仿真的预期：站姿动作结束时离胶带只有几厘米。
+- 再用 `--policy-dir policies/official_supermimic_50k` 跑一遍，label 里写 `50k`。
 
-## 5. After the session
+## 5. 上机之后
 
-Copy the records and console logs back to the server:
+把记录和控制台日志拉回服务器：
 
 ```bash
 $R pull
 ```
 
-Each record has, per tick, the joints, the commands, the timing, the motion-capture pose
-(`mocap_pos`, `mocap_quat_wxyz`), its age and Motive's frame number, whether a tracked pose was
-fresh (`odom_source` 6) and the reference frame the policy tracked (`ref_frame`); the manifest
-holds the motion file's SHA-256, its segments and event frames, Motive's latency and skipped
-frames. From these come the motion capture's noise, latency, occlusions and calibration offset,
-each policy's drift from the reference on the robot, and a replay in simulation for comparison.
+每份记录逐拍包含：关节、指令、耗时、动捕位姿（`mocap_pos`、`mocap_quat_wxyz`）、它的延迟和
+Motive 的帧号、这一拍是否有新的跟踪位姿（`odom_source` 为 6）、策略跟的参考帧（`ref_frame`）；
+manifest 里有动作文件的 SHA-256、分段和事件帧、Motive 的延迟和跳帧数。由这些得出动捕的噪声、
+延迟、遮挡和标定偏移，每个策略在真机上离参考的漂移，以及在仿真里回放做对比。
