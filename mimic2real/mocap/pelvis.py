@@ -15,8 +15,8 @@ The filter holds the state at the last capture; ``estimate(now)`` carries a copy
 ``now`` through the IMU samples since, which takes the motion-capture latency out. IMU and
 capture times must share a clock (``time.monotonic()`` of this host).
 
-``add_imu`` runs in the robot's low-state handler 500 times a second, beside the DDS
-decoding, so it only appends the raw sample to a bounded deque (no lock, no numpy): any
+``add_imu`` runs in the robot's low-state handler (250 times a second on the robot), beside
+the DDS decoding, so it only appends the raw sample to a bounded deque (no lock, no numpy): any
 work there holds the interpreter lock and, in a test against the DDS simulator, stalled
 the control program's start for minutes. The samples are converted when a capture or an
 estimate uses them.
@@ -54,7 +54,7 @@ class PelvisSettings:
     imu_noise: float = 0.2  # m/s^2 per sqrt(Hz): process noise with the IMU
     acceleration_noise: float = 0.8  # m/s^2 per sqrt(Hz): without it
     velocity_std: float = 1.0  # m/s, before the second measurement
-    imu_history: int = 250  # IMU samples kept (0.5 s at the G1's 500 Hz)
+    imu_history: int = 250  # IMU samples kept (1 s at the low-state reader's 250 Hz)
 
 
 @dataclass(frozen=True)

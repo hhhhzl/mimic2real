@@ -50,6 +50,42 @@ logger = logging.getLogger(__name__)
 
 STATE_WAIT_SECONDS = 10.0
 MOTION_SWITCHER_ATTEMPTS = 6
+# The G1 publishes its low state 1000 times a second. Decoding one message in Python costs about
+# 0.5 ms on the robot's Orin and checking its CRC 0.4 ms, all under the interpreter lock: handling
+# every message took most of a core and the control loop overran every tick. The state reader
+# takes only the newest message, this often.
+STATE_READ_PERIOD = 0.004
+
+
+class LatestStateReader:
+    """Takes the newest message of a topic every ``period`` seconds and hands it to ``handler``.
+
+    The reader keeps one message (history depth 1), so messages that arrive between two reads are
+    replaced before Python decodes them; a DDS listener would decode every one of them.
+    """
+
+    def __init__(self, topic: str, msg_type, handler, period: float = STATE_READ_PERIOD):
+        from cyclonedds.qos import Policy, Qos  # type: ignore
+        from unitree_sdk2py.core.channel import ChannelFactory  # type: ignore
+
+        self._channel = ChannelFactory().CreateChannel(topic, msg_type)
+        self._channel.SetReader(Qos(Policy.History.KeepLast(1)))
+        self._handler = handler
+        self._period = period
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="low_state", daemon=True)
+        self._thread.start()
+
+    def _run(self):
+        while not self._stop.is_set():
+            sample = self._channel.Read(0.5)  # waits for the next message, then takes the newest
+            if sample is not None and hasattr(sample, "motor_state"):  # not an invalid sample
+                self._handler(sample)
+            self._stop.wait(self._period)
+
+    def close(self):
+        self._stop.set()
+        self._thread.join(timeout=1.0)
 
 
 class CommandMode(Enum):
@@ -132,8 +168,8 @@ class UnitreeSdkEnv(Environment):
         if len(self.low_cmd.motor_cmd) < self._motor_dof_count:
             raise ValueError(f"{self._msg_type} LowCmd has fewer than {self._motor_dof_count} motor slots")
 
-        self.lowstate_subscriber = ChannelSubscriber(self.cfg_env.unitree.lowstate_topic, low_state_type)
-        self.lowstate_subscriber.Init(self._low_state_handler, 10)
+        self.lowstate_reader = LatestStateReader(self.cfg_env.unitree.lowstate_topic, low_state_type,
+                                                 self._low_state_handler)
         self._init_done = False
         self.wait_for_low_state()
 

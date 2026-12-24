@@ -207,7 +207,7 @@ class MocapOdometry:
         return set(self.others)
 
     def add_imu(self, stamp, specific_force, gyro):
-        """One pelvis IMU sample (the robot environment's low-state handler calls this, 500
+        """One pelvis IMU sample (the robot environment's low-state handler calls this, 250
         times a second: it only stores the sample)."""
         self.estimator.add_imu(stamp, specific_force, gyro)
 

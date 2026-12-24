@@ -180,6 +180,39 @@ def close_pipeline(pipeline):
         ctrl_manager.close()
 
 
+FRESH_STATE_AGE = 0.02  # s
+FRESH_STATE_WAIT = 1.0  # s
+
+
+def wait_for_fresh_state(env, age=FRESH_STATE_AGE, wait=FRESH_STATE_WAIT):
+    """Wait until the robot's low state is at most ``age`` old and, with motion capture, a tracked
+    pose is within its timeout, for up to ``wait`` seconds.
+
+    The full garbage collection before the loop holds the interpreter lock for about 0.2 s on the
+    robot's Orin, and the low-state and motion-capture threads cannot take messages meanwhile: the
+    first tick then found the state 0.2 s old, past the 0.1 s state timeout, and damped the robot,
+    and found no tracked pose within 0.1 s (which damps with --mocap-stop-on-loss). Envs without
+    the check (the MuJoCo simulation) skip the wait; if the state stays old, the first tick's
+    checks damp as before.
+    """
+    is_fresh = getattr(env, "state_is_fresh", None)
+    if is_fresh is None:
+        return
+    odometry = getattr(env, "mocap_odometry", None)
+
+    def ready():
+        if not is_fresh(age):
+            return False
+        if odometry is None:
+            return True
+        odometry.update()
+        return bool(odometry.is_valid)
+
+    deadline = time.monotonic() + wait
+    while not ready() and time.monotonic() < deadline:
+        time.sleep(0.002)
+
+
 STOP_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
 
 
@@ -243,6 +276,7 @@ def main():
     # stalled the control loop and the command writer thread together.
     gc.collect()
     gc.freeze()
+    wait_for_fresh_state(getattr(pipeline, "env", None))
 
     stop = StopSignals()
     stop.install()

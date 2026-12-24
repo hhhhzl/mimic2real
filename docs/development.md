@@ -102,6 +102,7 @@ Tools marked "deploy" run with `.venv-deploy/bin/python`, the others with `.venv
 | `tools/check_unitree_env_safety.py` | drive `UnitreeSdkEnv` against the simulated robot and check every command mode and watchdog (16 checks) |
 | `tools/check_deploy_on_dds_sim.py --stack robojudo\|kyrie` | run a whole real-robot program against the simulated robot with a scripted operator: start, default pose, policy, gantry release, stop. Logs and JSON summary in `outputs/sim_runs/` |
 | `tools/robot_remote.py push-code\|push\|start\|stop\|status\|log\|attach\|pull\|shell` | from another machine over SSH (`MIMIC2REAL_ROBOT=user@host`): copy the code and files to the robot's computer, run `run_robot.py` there in tmux, stop it with SIGINT (damping first, never killed), pull the records back ([first-robot-session.md](first-robot-session.md)). Standard library only |
+| `tools/mocap_mount_height.py <record>` | height of the pelvis above the motion-capture rigid body (the Z of `--mocap-mount`) from a standing run's tick record: the pelvis height the joint angles give with the feet flat, minus the rigid body's height; also the value from the reference height |
 | `tools/time_official_actor.py <policy dir>` | load an exported official actor (checked against the trainer's actions) and time single calls on this machine |
 
 **Setup**

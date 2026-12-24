@@ -91,9 +91,13 @@
    cd <服务器上的 mimic2real 仓库>
    export MIMIC2REAL_ROBOT=unitree@<机器人地址>
    export MIMIC2REAL_ROBOT_DIR=<我们的文件夹>/mimic2real   # 机器人上的仓库，相对它的家目录
-   R="python3 tools/robot_remote.py"
+   R() { python3 tools/robot_remote.py "$@"; }
    OUTPUTS=<服务器上的训练输出文件夹>
    ```
+
+   `R` 定义成函数，在 sh、bash 和 zsh 里都能用（写成变量 `R="python3 ..."` 再用 `$R`，zsh 不会把它
+   拆成命令和参数）。下面的命令都写成一行：多行命令里行尾的 `\` 后面如果多了空格，那一行就被
+   当成命令的结尾，程序只收到前半截参数。
 
    机器人是多人共用的：我们的东西都放在它上面的一个文件夹里。机器人需要 tmux
    （`sudo apt install tmux`）；没有 tmux 时 `start` 会拒绝启动，因为程序会跟着 SSH 一起退出。
@@ -110,8 +114,8 @@
 3. 拷代码、在机器人上搭环境：
 
    ```bash
-   $R push-code
-   $R shell -- bash tools/install_robot_env.sh
+   R push-code
+   R shell -- bash tools/install_robot_env.sh
    ```
 
    `push-code` 把本仓库的文件（git 跟踪的，以及 git 不忽略的新文件）和机器人需要的那部分
@@ -126,15 +130,15 @@
 4. 拷策略和动作：
 
    ```bash
-   $R push $OUTPUTS/onboard_sensors/001/portable_policy policies/official_supermimic_50k
-   $R push $OUTPUTS/onboard_sensors/002/portable_policy policies/official_supermimic_100k
-   $R push $OUTPUTS/robot_motions/first_session data/motions/first_session
+   R push $OUTPUTS/onboard_sensors/001/portable_policy policies/official_supermimic_50k
+   R push $OUTPUTS/onboard_sensors/002/portable_policy policies/official_supermimic_100k
+   R push $OUTPUTS/robot_motions/first_session data/motions/first_session
    ```
 
 5. 在机器人的电脑上给官方策略计时：
 
    ```bash
-   $R shell -- .venv-deploy/bin/python tools/time_official_actor.py policies/official_supermimic_100k
+   R shell -- .venv-deploy/bin/python tools/time_official_actor.py policies/official_supermimic_100k
    ```
 
    加载时会和训练端的动作比对。控制循环是 50 Hz，所以一次推理必须远低于 20 ms，99 分位也
@@ -170,7 +174,7 @@
 3. **在机器人上看动捕数据**（终端 A）：
 
    ```bash
-   $R shell -- .venv-deploy/bin/python tools/watch_mocap.py --body <ID> --relayed --seconds 30
+   R shell -- .venv-deploy/bin/python tools/watch_mocap.py --body <ID> --relayed --seconds 30
    ```
 
    每秒先打印 G1 的一行，看这几项：
@@ -198,13 +202,13 @@
 ## 2. 机器人吊在龙门架上
 
 ```bash
-$R shell -- .venv-deploy/bin/python tools/watch_robot_state.py --interface eth0 --seconds 20
+R shell -- .venv-deploy/bin/python tools/watch_robot_state.py --interface eth0 --seconds 20
 ```
 
 这一步只读，不发任何指令。看消息频率、间隔、电机温度、有没有关节顶在限位。这台 G1 的
 LowState 是 1 kHz，约 5 % 的消息会以同一个 tick 收到两次（算在 `tick_step` 的 "other" 里），
 没有影响：程序只用最新的状态。`eth0` 是 Orin 连机器人内网的网口，也是配置的默认值；不一样时
-用 `$R shell -- ip -br addr` 查，下面再加 `--net-if`。
+用 `R shell -- ip -br addr` 查，下面再加 `--net-if`。
 
 ## 3. 发布权重（第一次运行顺便测刚体的安装高度）
 
@@ -214,19 +218,22 @@ LowState 是 1 kHz，约 5 % 的消息会以同一个 tick 收到两次（算在
 2. **启动**（终端 A）：
 
    ```bash
-   $R start --label released-stand_home -- -c g1_supermimic_motion_real \
-     --motion data/motions/first_session/stand_home.npz \
-     --mocap-body <ID> --mocap-relayed --mocap-mount <X> <Y> 0
+   R start --label released-stand_home -- -c g1_supermimic_motion_real --motion data/motions/first_session/stand_home.npz --mocap-body <ID> --mocap-relayed --mocap-mount <X> <Y> 0
    ```
 
    它会问 `Start? [y/N]`，输入 `y`。程序一启动就接管 Unitree 自己的控制，关节会软下来，所以
    这时机器人必须吊着。启动后打印 `running as pid ...` 和最后几行日志；如果显示
-   `NOT running`，用 `$R log --lines 60` 看报错。
+   `NOT running`，用 `R log --lines 60` 看报错。
+
+   报错是 `ReleaseMode failed with code 7008` 时，Unitree 自己的运动服务没有交出控制，程序在发出
+   任何指令之前就退出了。先原样再启动一次；还不行，就在机器人吊着、关节软着的时候按 Unitree
+   遥控器的 L2+R2 进调试模式，用第 2 步的只读检查确认第一行是 `motion switcher mode: ''`，再启动。
+   调试模式一直保持到机器人重启：机器人是共用的，测完要重启一次。
 
 3. **看输出**（终端 B）：
 
    ```bash
-   $R log --follow
+   R log --follow
    ```
 
    在这里按 Ctrl+C 只是不看了，不影响程序。等日志出现 `ready in PASSIVE_DEFAULT`。
@@ -240,39 +247,33 @@ LowState 是 1 kHz，约 5 % 的消息会以同一个 tick 收到两次（算在
    10 秒、收尾 1 秒，之后停在最后一帧。
 
 7. **结束：** 14 秒后按 B 进阻尼，机器人变软，由龙门架接住；再按 L1+R1+A，程序退出，tmux
-   会话也结束。也可以在终端 A 执行 `$R stop`（先阻尼再退出）。过程中任何时候看着不对，直接
+   会话也结束。也可以在终端 A 执行 `R stop`（先阻尼再退出）。过程中任何时候看着不对，直接
    按 B。
 
 8. **拉回记录**（终端 A）：
 
    ```bash
-   $R status        # 应显示 run_robot.py is not running
-   $R pull          # 记录拉到服务器的 outputs/robot_logs/ 和 outputs/robot_runs/
+   R status        # 应显示 run_robot.py is not running
+   R pull          # 记录拉到服务器的 outputs/robot_logs/ 和 outputs/robot_runs/
    ```
 
    每次运行都在机器人上写一份逐拍记录 `outputs/robot_logs/<UTC 时间>_<配置>/` 和一份控制台日志
-   `outputs/robot_runs/<时间>-<label>.log`，`$R pull` 把两者拷到服务器上的同名文件夹。用动捕时，
+   `outputs/robot_runs/<时间>-<label>.log`，`R pull` 把两者拷到服务器上的同名文件夹。用动捕时，
    记录文件夹里还有 `natnet.raw`：收到的每一个动捕包原样保存，所以所有刚体（包括小球）和散点
    都以 Motive 的完整帧率留下来，时间和逐拍记录用同一个时钟，可以对齐。
 
-9. **算刚体的安装高度 Z。** `stand_home` 第 200 到 600 帧参考骨盆高 0.773 m。Z 填 0 时记录里
-   就是刚体的高度。用任何装了 numpy、能导入本仓库的 Python 环境（例如 `.venv/bin/python`）：
+9. **算刚体的安装高度 Z**（在机器人上算：它的环境里有需要的包）：
 
    ```bash
-   F=outputs/robot_logs/$(ls -t outputs/robot_logs | head -1)
-   .venv/bin/python - $F <<'EOF'
-   import sys
-   import numpy as np
-   from mimic2real.deploy.tick_recorder import load_record
-   r = load_record(sys.argv[1])
-   ok = (r["odom_source"] == 6) & (r["ref_frame"] >= 200) & (r["ref_frame"] < 600)
-   print("ticks used:", int(ok.sum()), " mount Z =", round(0.773 - float(np.median(r["mocap_pos"][ok, 2])), 3))
-   EOF
+   R shell -- bash -c '.venv-deploy/bin/python tools/mocap_mount_height.py outputs/robot_logs/$(ls -t outputs/robot_logs | head -1)'
    ```
 
-   `ticks used` 应该在 400 左右；是 0 说明保持站姿那段时间动捕位姿没有及时到达。之后每次运行
-   都带 `--mocap-mount <X> <Y> <Z>`。官方策略的目标直接用骨盆高度；刚体在骨盆上方 10 cm 时，
-   Z 不对的话，身体倾斜 20° 会让跟踪点横向偏 3 cm。
+   用 `stand_home` 第 200 到 600 帧（保持站姿）里有新动捕位姿的拍：`ticks_used` 应该在 400 左右，
+   是 0 说明那段时间动捕位姿没有及时到达。Z 取 `mount_z_from_joints_m`：按关节角算出双脚平踩
+   地面时骨盆的高度，减去刚体的高度。`mount_z_from_reference_m` 假定机器人站得和参考一样高
+   （0.773 m）；第一次上机时机器人实际低 9 mm，两个数是 0.080 和 0.090。之后每次运行都带
+   `--mocap-mount <X> <Y> <Z>`。官方策略的目标直接用骨盆高度；Z 不对的话，身体倾斜 20° 还会让
+   跟踪点横向偏 3 cm。
 
 10. **其余动作。** 同一条命令，只改 `--motion` 和 `--label`，按这个顺序：
     1. `stand_home`
@@ -284,19 +285,19 @@ LowState 是 1 kHz，约 5 % 的消息会以同一个 tick 收到两次（算在
 
     发布权重不读位置，结束时离胶带有距离是正常的：仿真里是 0.1–1.5 m。
 
-**其他用法：** `$R attach` 进 tmux 看程序实时输出。在 attach 里按 Ctrl+C 会让程序先阻尼再
+**其他用法：** `R attach` 进 tmux 看程序实时输出。在 attach 里按 Ctrl+C 会让程序先阻尼再
 退出；只想离开就先按 Ctrl+B 再按 D。同一时间只能跑一个程序，会话还在时 `start` 会拒绝。
 
 ## 4. 官方策略：先 10 万次，再 5 万次，只吊着跑
 
 ```bash
-$R start --label 100k-<motion> -- -c g1_official_supermimic_motion_real \
-  --policy-dir policies/official_supermimic_100k --motion data/motions/first_session/<motion>.npz \
-  --mocap-body <ID> --mocap-relayed --mocap-mount <X> <Y> <Z> --mocap-stop-on-loss
+R start --label 100k-<motion> -- -c g1_official_supermimic_motion_real --policy-dir policies/official_supermimic_100k --motion data/motions/first_session/<motion>.npz --mocap-body <ID> --mocap-relayed --mocap-mount <X> <Y> <Z> --mocap-stop-on-loss
 ```
 
 - 没有 `--mocap-body` 程序不启动；某一拍没有动捕位姿，策略就停。加了 `--mocap-stop-on-loss`
-  后，0.1 秒收不到跟踪位姿就让机器人进阻尼；仿真里两份导出在位姿停在旧值时都会摔。
+  后，0.1 秒收不到跟踪位姿就让机器人进阻尼；仿真里两份导出在位姿停在旧值时都会摔。这个检查在
+  按 Y 之前（被动模式）也生效：那时丢了动捕，程序停在阻尼模式，位姿回来后照常按 Y。骨盆的
+  标记点不要被人、绳子或机器人自己的手臂挡住。
 - 顺序：`stand_home`、`stand_side_right`、`stand_side_left`、`stand_duck_shallow`、
   `stand_retreat`（仿真里最常走远的一个）、`stand_side_left_then_side_right`，然后是速率和编辑。
   站姿动作都能回到胶带位置后，再跑走路的。
@@ -310,7 +311,7 @@ $R start --label 100k-<motion> -- -c g1_official_supermimic_motion_real \
 把记录和控制台日志拉回服务器：
 
 ```bash
-$R pull
+R pull
 ```
 
 每份记录逐拍包含：关节、指令、耗时、动捕位姿（`mocap_pos`、`mocap_quat_wxyz`）、它的延迟和

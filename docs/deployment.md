@@ -176,7 +176,7 @@ In a simulated walk with 1 mm capture noise at 100 Hz and 6.7 ms latency, the es
 1.2 mm in position and 0.030 m/s in velocity (RMS). Without the IMU the velocity error is 0.096 m/s.
 The code is our internal deployment estimator, rewritten to share the control program's
 interpreter: each capture costs about 0.4 ms and each control tick's estimate about 0.3 ms, and the
-500 Hz IMU feed only appends to a queue.
+250 Hz IMU feed only appends to a queue.
 
 **With the simulated robot.** `tools/check_deploy_on_dds_sim.py --mocap` also makes the simulator
 stand in for Motive (`--natnet-to` of `unitree_dds_sim.py`: the pelvis as a rigid body 10 cm above
