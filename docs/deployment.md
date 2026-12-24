@@ -155,10 +155,20 @@ to check (wrong ID, body never tracked, no packets). If the Mac cannot reach Mot
 - If no tracked pose arrives for 0.1 s during the run, the base position and velocity keep their
   last values and the log says so. Shorter gaps are bridged with the IMU. `--mocap-stop-on-loss`
   damps the robot instead, for policies that use the position.
-- `--mocap-mount X Y Z` is the pelvis origin in the rigid body's frame. With the default 0 the
-  rigid body's origin (the markers' centre in Motive's default) stands in for the pelvis: paths and
-  drift from the start are right, the height is the markers' height, and turning moves the point
-  by the offset. Measure the offset when the absolute pelvis height matters.
+- `--mocap-mount X Y Z` is the pelvis origin from the rigid body's pivot, along the pelvis's own
+  axes (forward, left, up). With the default 0 the rigid body's origin (the markers' centre in
+  Motive's default) stands in for the pelvis: paths and drift from the start are right, the height
+  is the markers' height, and turning moves the point by the offset. Measure the offset when the
+  absolute pelvis height matters (`tools/mocap_mount_height.py` gives Z from a standing run).
+- `--mocap-mount-rotation W X Y Z` is the pelvis's axes in the rigid body's. The default takes the
+  rigid body's axes for the pelvis's, which holds only if step 2 above was done exactly. **Measure
+  it before running a policy that reads the pelvis pose:** `tools/mocap_mount_rotation.py <record>`
+  compares the tilt the IMU measured with the tilt of the captured pose over a run and prints the
+  argument. The run must tilt the pelvis in more than one direction: a motion with steps, or the
+  hanging robot tilted by hand (the program records in every mode). On the first robot session the
+  rigid body, made while the robot hung, was 46° off about the vertical; the two policies with
+  position feedback then saw every position error turned by 46° and walked away from the reference
+  or fell, and the simulation check with that turn (`--condition mocap+turn-46`) does the same.
 
 **What it gives.**
 
@@ -226,9 +236,10 @@ is the IMU's.
 `tools/sim_check.py` plays reference clips with one or more policy configs in RoboJuDo's MuJoCo
 simulation, headless, under named disturbances: sensor noise and bias, 15 ms latency, gain errors,
 extra mass, low friction, pushes, and the pelvis pose from a simulated Motive (noise, latency, a
-rigid body off its calibration, occlusions) through this repository's own estimator, as on the
-robot. Each episode reports a fall (the training failure test), the joint tracking error and the
-pelvis drift from the reference. `--help` lists the conditions.
+rigid body off its calibration, occlusions, and with `turn<N>` its axes turned N degrees about the
+vertical) through this repository's own estimator, as on the robot. Each episode reports a fall
+(the training failure test), the joint tracking error and the pelvis drift from the reference.
+`--help` lists the conditions.
 
 ```bash
 .venv-deploy/bin/python tools/sim_check.py sweep --out outputs/sim_check/<name> \
@@ -297,3 +308,23 @@ rejects and motion-switcher calls.
 pose, policy, gantry release, stop) and writes its logs to `outputs/sim_runs/`.
 `tools/check_unitree_env_safety.py` checks every command mode and watchdog of the macOS robot
 environment.
+
+## A robot run beside its reference and a simulated run
+
+`tools/compare_replay.py` puts a robot run's tick record, the motion file it played and any number
+of simulated runs (`tools/sim_check.py run --trace`) in one MuJoCo scene, each robot in its own
+colour, all at the same reference frame, and writes a video or opens a window:
+
+```bash
+.venv-deploy/bin/python tools/sim_check.py run -c g1_supermimic_motion --motion data/motions/<clip>.npz \
+  --trace outputs/replays/<clip>_simulation.npz > /dev/null
+.venv-deploy/bin/python tools/compare_replay.py --record outputs/robot_logs/<run> \
+  --motion data/motions/<clip>.npz --sim simulation=outputs/replays/<clip>_simulation.npz \
+  --video outputs/replays/<run>.mp4          # or .gif; --view opens a window (mjpython on macOS)
+```
+
+Each robot is put on the reference's pose at the moment its policy took over, as the policy places
+the reference. The real robot's joints are the encoders', its pelvis position and heading come from
+motion capture and its tilt from the IMU; the rigid body's turn on the pelvis is measured from the
+record. It prints how far each pelvis strayed from the reference's. A headless machine needs
+`MUJOCO_GL=egl`; an `.mp4` needs `imageio` and `imageio-ffmpeg`, a `.gif` only Pillow.

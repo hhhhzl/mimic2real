@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 
 from mimic2real.mocap import natnet
+from mimic2real.mocap.mount import correction_from_gravity
 from mimic2real.mocap.odometry import MocapOdometry, MocapSettings
 from mimic2real.mocap.pelvis import PelvisEstimator, PelvisSettings
 from mimic2real.mocap.rotations import conjugate, from_rotation_vector, multiply, normalize, rotate, yaw
@@ -150,6 +151,31 @@ def test_the_mount_carries_the_rigid_body_to_the_pelvis():
     assert position < 0.003
     position_unmounted, _ = run_estimator(PelvisSettings(), mount_offset=mount)
     assert position_unmounted > 0.1
+
+
+def test_the_rigid_bodys_turn_on_the_pelvis_is_measured_from_tilts():
+    rng = np.random.default_rng(3)
+    # A rigid body made while the robot hung 46 degrees off the world's +x, a little tilted.
+    turn = multiply(from_rotation_vector([0, 0, np.radians(-46.0)]), from_rotation_vector(np.radians([-1.0, -3.0, 0])))
+    pelvis, capture, imu = [], [], []
+    for _ in range(400):
+        heading = from_rotation_vector([0, 0, rng.uniform(-np.pi, np.pi)])
+        q = multiply(heading, from_rotation_vector([rng.normal(0, 0.08), rng.normal(0, 0.15), 0]))
+        pelvis.append(q)
+        capture.append(multiply(q, turn))  # what motion capture reports
+        imu.append(multiply(from_rotation_vector([0, 0, 0.7]), q))  # the IMU's heading is its own
+    correction, report = correction_from_gravity(np.array(capture), np.array(imu))
+    assert abs(report["yaw_deg"] - 46.0) < 0.5 and report["residual_deg_median"] < 0.01
+    assert min(report["tilt_spread_deg"]) > 3.0
+    # Given to the estimator as the mount rotation, it turns the captured pose into the pelvis's.
+    estimator = PelvisEstimator(PelvisSettings(mount_rotation=tuple(correction)))
+    for q, body in zip(pelvis[:20], capture[:20], strict=True):
+        _, mounted = estimator.mount(np.zeros(3), body)
+        assert abs(abs(float(np.dot(mounted, q))) - 1.0) < 1e-9
+    # A robot that only stood still shows no spread: the heading of the turn is not measured.
+    still = [multiply(pelvis[0], turn)] * 100
+    _, report = correction_from_gravity(np.array(still), np.array([imu[0]] * 100))
+    assert max(report["tilt_spread_deg"]) < 1e-6
 
 
 def test_no_estimate_before_the_first_capture():

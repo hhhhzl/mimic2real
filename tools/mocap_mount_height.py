@@ -20,45 +20,16 @@ import json
 import sys
 from pathlib import Path
 
-import mujoco
 import numpy as np
-from scipy.spatial.transform import Rotation
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from mimic2real.deploy.tick_recorder import load_record
+from mimic2real.mocap.mount import PelvisAboveFeet
 
 G1_MODEL = ROOT / "third_party/RoboJuDo-Plus/assets/robots/g1/g1_29dof_rev_1_0.xml"
-FOOT_BODIES = ("left_ankle_roll_link", "right_ankle_roll_link")
 ODOM_TRACKED = 6  # the tick had a tracked pose within the timeout
-
-
-class PelvisAboveFeet:
-    """Pelvis height above the lowest point of the feet, from joint angles and the pelvis tilt."""
-
-    def __init__(self, joint_names, model_path=G1_MODEL):
-        self.model = mujoco.MjModel.from_xml_path(str(model_path))
-        self.data = mujoco.MjData(self.model)
-        self.qpos_address = [int(self.model.joint(name).qposadr[0]) for name in joint_names]
-        feet = {self.model.body(name).id for name in FOOT_BODIES}
-        self.foot_meshes = []
-        for geom in range(self.model.ngeom):
-            if self.model.geom_bodyid[geom] in feet and self.model.geom_type[geom] == mujoco.mjtGeom.mjGEOM_MESH:
-                mesh = self.model.geom_dataid[geom]
-                first = self.model.mesh_vertadr[mesh]
-                self.foot_meshes.append((geom, self.model.mesh_vert[first:first + self.model.mesh_vertnum[mesh]]))
-
-    def height(self, joint_pos, quat_wxyz):
-        roll, pitch, _ = Rotation.from_quat(np.asarray(quat_wxyz)[[1, 2, 3, 0]]).as_euler("xyz")
-        x, y, z, w = Rotation.from_euler("xyz", [roll, pitch, 0.0]).as_quat()
-        self.data.qpos[:3] = 0.0
-        self.data.qpos[3:7] = [w, x, y, z]
-        self.data.qpos[self.qpos_address] = joint_pos
-        mujoco.mj_kinematics(self.model, self.data)
-        lowest = min(float((vertices @ self.data.geom_xmat[geom].reshape(3, 3).T + self.data.geom_xpos[geom])[:, 2].min())
-                     for geom, vertices in self.foot_meshes)
-        return -lowest
 
 
 def mount_height(folder, first_frame=200, last_frame=600, reference_height=0.773, every=5):
@@ -71,7 +42,7 @@ def mount_height(folder, first_frame=200, last_frame=600, reference_height=0.773
     if used.size == 0:
         raise SystemExit(f"{folder}: no tick with a tracked pose in reference frames {first_frame} to {last_frame}")
     body_height = np.asarray(record["mocap_pos"])[used, 2] - started_with
-    kinematics = PelvisAboveFeet(manifest["joint_names"])
+    kinematics = PelvisAboveFeet(manifest["joint_names"], G1_MODEL)
     pelvis = np.array([kinematics.height(record["dof_pos"][k], record["imu_quat_wxyz"][k]) for k in used[::every]])
     return {
         "ticks_used": int(used.size),

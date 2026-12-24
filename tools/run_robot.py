@@ -49,6 +49,7 @@ from robojudo.config.config_manager import ConfigManager
 import mimic2real.deploy.g1_supermimic_cfg  # noqa: F401  (registers the configs)
 from mimic2real.deploy.tick_recorder import TickRecorder, check_record_dir, default_record_dir
 from mimic2real.mocap.odometry import MocapSettings
+from mimic2real.mocap.rotations import normalize, rotate
 
 logger = logging.getLogger("robojudo")
 
@@ -83,7 +84,13 @@ def parse_args():
     mocap.add_argument("--mocap-local-ip", default="0.0.0.0", help="this host's address on Motive's network")
     mocap.add_argument("--mocap-port", type=int, default=1511, help="data port (and the relay's target port)")
     mocap.add_argument("--mocap-mount", type=float, nargs=3, metavar=("X", "Y", "Z"), default=(0.0, 0.0, 0.0),
-                       help="the pelvis origin in the rigid body's frame, m (rigid body built facing +x)")
+                       help="the pelvis origin from the rigid body's pivot, m, along the pelvis's own axes "
+                            "(forward, left, up)")
+    mocap.add_argument("--mocap-mount-rotation", type=float, nargs=4, metavar=("W", "X", "Y", "Z"),
+                       default=(1.0, 0.0, 0.0, 0.0),
+                       help="the pelvis's axes in the rigid body's (a quaternion), as tools/mocap_mount_rotation.py "
+                            "measures it from a run; the default takes the rigid body's axes for the pelvis's, "
+                            "which holds only if it was made with the robot upright and facing the world's +x")
     mocap.add_argument("--mocap-stop-on-loss", action="store_true",
                        help="damp the robot when no tracked pose arrives for 0.1 s (for policies that use it)")
     parser.add_argument("--stop-hold", type=float, default=2.0,
@@ -97,13 +104,15 @@ def parse_args():
 
 
 def mocap_settings(args) -> MocapSettings:
+    rotation = normalize(args.mocap_mount_rotation)
     return MocapSettings(
         body_id=args.mocap_body,
         server=args.mocap_server,
         local_ip=args.mocap_local_ip,
         multicast=args.mocap_multicast,
         data_port=args.mocap_port,
-        mount_offset=tuple(args.mocap_mount),
+        mount_offset=tuple(float(v) for v in rotate(rotation, args.mocap_mount)),  # to the rigid body's axes
+        mount_rotation=tuple(float(v) for v in rotation),
         stop_on_loss=args.mocap_stop_on_loss,
     )
 

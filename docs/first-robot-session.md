@@ -150,7 +150,10 @@
 1. **在 Motive 里建刚体。**
    - 在骨盆的刚性部位贴 3 个以上标记点：不要共线，两两距离各不相同。
    - 机器人站直、面朝 Motive 的 +x，选中这些点，右键 Create Rigid Body，记下 Streaming ID
-     （下面写作 `<ID>`）。
+     （下面写作 `<ID>`）。Motive 在创建的那一刻把世界坐标轴给了刚体，所以机器人要**双脚踩在地上
+     站直**再建，不要吊着建：吊着的机器人会绕绳子转。第一次上机的刚体就这样偏了 46°，读动捕
+     位姿的两份策略因此走飞、摔倒。建得再仔细也会差几度，所以第 3 步的第 10 小步还要用记录量
+     一次，把修正值交给程序。
    - 每个小球也建成一个刚体：每个球上 3 个以上标记点，各个球的点位排布要互不相同，Motive 才
      分得清；分别记下它们的 Streaming ID。
    - Streaming 面板：打开 Broadcast Frame Data 和 Rigid Bodies，Up Axis 选 Z，单位米。记下
@@ -196,8 +199,8 @@
    没到机器人，依次看转发的计数、ping、Motive 是否在发。它 20 秒后自己退出。它和机器人程序
    用同一个端口，必须等它退出后再 `start`。
 
-4. **用卷尺量偏移：** 骨盆中心相对刚体原点（标记点的中心）的位置，X 向前、Y 向左，单位米，
-   下面写作 `<X> <Y>`。Z 由第一次运行得出（第 3 步）。
+4. **用卷尺量偏移：** 骨盆中心相对刚体原点（标记点的中心）的位置，沿机器人自己的方向量：
+   X 向前、Y 向左，单位米，下面写作 `<X> <Y>`。Z 由第一次运行得出（第 3 步）。
 
 ## 2. 机器人吊在龙门架上
 
@@ -275,7 +278,22 @@ LowState 是 1 kHz，约 5 % 的消息会以同一个 tick 收到两次（算在
    `--mocap-mount <X> <Y> <Z>`。官方策略的目标直接用骨盆高度；Z 不对的话，身体倾斜 20° 还会让
    跟踪点横向偏 3 cm。
 
-10. **其余动作。** 同一条命令，只改 `--motion` 和 `--label`，按这个顺序：
+10. **量刚体相对骨盆转了多少**（跑读动捕位姿的策略之前必须做）。发布权重不读动捕，先用它跑
+    一个骨盆会前后、左右都倾斜的动作（`stand_side_left` 或 `stand_duck_shallow`），然后在机器人上算：
+
+    ```bash
+    R shell -- bash -c '.venv-deploy/bin/python tools/mocap_mount_rotation.py outputs/robot_logs/$(ls -t outputs/robot_logs | head -1)'
+    ```
+
+    它逐拍比较 IMU 测到的骨盆倾斜和动捕位姿里的倾斜：刚体绕竖轴转了多少，前倾在刚体坐标里
+    就有多少变成侧倾。输出里 `rigid_body_turn_left_uncorrected` 是还没修正的偏差
+    （`yaw_deg` 是绕竖轴的），`run_robot_argument` 是下一次启动要加的参数
+    `--mocap-mount-rotation W X Y Z`。出现 `warning` 说明这次运行骨盆倾斜得不够，换一个动作，或者
+    把吊着的机器人用手前后左右各扳十几度（程序在任何模式下都记录，不用按 X）。加上参数再跑
+    一次同样的动作复查：`yaw_deg` 应该在 ±2° 以内。仿真里官方策略的站立动作偏到 10° 没有影响，
+    行走从 5° 起就更偏，20° 起侧步会走飞。
+
+11. **其余动作。** 同一条命令，只改 `--motion` 和 `--label`，按这个顺序：
     1. `stand_home`
     2. `stand_duck_shallow`、`stand_retreat`、`stand_side_right`、`stand_side_left`
     3. `stand_side_left_rate_1.2`、`stand_side_left_rate_1.6`
@@ -291,8 +309,11 @@ LowState 是 1 kHz，约 5 % 的消息会以同一个 tick 收到两次（算在
 ## 4. 官方策略：先 10 万次，再 5 万次，只吊着跑
 
 ```bash
-R start --label 100k-<motion> -- -c g1_official_supermimic_motion_real --policy-dir policies/official_supermimic_100k --motion data/motions/first_session/<motion>.npz --mocap-body <ID> --mocap-relayed --mocap-mount <X> <Y> <Z> --mocap-stop-on-loss
+R start --label 100k-<motion> -- -c g1_official_supermimic_motion_real --policy-dir policies/official_supermimic_100k --motion data/motions/first_session/<motion>.npz --mocap-body <ID> --mocap-relayed --mocap-mount <X> <Y> <Z> --mocap-mount-rotation <W> <X> <Y> <Z> --mocap-stop-on-loss
 ```
+
+- `--mocap-mount-rotation` 用第 3 步第 10 小步量出的值。不加它，程序把刚体的坐标轴当成骨盆的：
+  策略看到的位置误差方向和参考的行进方向都会转一个角度。
 
 - 没有 `--mocap-body` 程序不启动；某一拍没有动捕位姿，策略就停。加了 `--mocap-stop-on-loss`
   后，0.1 秒收不到跟踪位姿就让机器人进阻尼；仿真里两份导出在位姿停在旧值时都会摔。这个检查在
@@ -321,3 +342,17 @@ manifest 里有动作文件的 SHA-256、分段和事件帧、Motive 的延迟�
 `mimic2real.mocap.natnet.raw_log_bodies(<记录文件夹>/natnet.raw)` 按刚体拆成数组（接收时间、
 Motive 帧号、位置、姿态、是否跟踪到）。由这些得出动捕的噪声、延迟、遮挡和标定偏移，每个策略在
 真机上离参考的漂移，小球和机器人的相对位置，以及在仿真里回放做对比。
+
+**把真机、参考和仿真放在一个画面里看。** 在装了部署环境、又有这些记录的机器上（比如 Mac），先在
+仿真里把同一个动作跑一遍并存下轨迹，再回放：
+
+```bash
+.venv-deploy/bin/python tools/sim_check.py run -c g1_supermimic_motion --motion data/motions/first_session/<motion>.npz --trace outputs/replays/<motion>_simulation.npz > /dev/null
+.venv-deploy/bin/python tools/compare_replay.py --record outputs/robot_logs/<记录文件夹> --motion data/motions/first_session/<motion>.npz --sim simulation=outputs/replays/<motion>_simulation.npz --video outputs/replays/<名字>.mp4
+```
+
+橙色是真机（关节来自编码器，骨盆的位置和朝向来自动捕，倾斜来自 IMU），绿色半透明是参考，蓝色
+是仿真；三者在策略接管的那一拍对齐，每一帧都处在同一个参考帧。`--video` 写 `.mp4` 或 `.gif`
+（没有显示器的机器加 `MUJOCO_GL=egl`），`--view` 开窗口（Mac 上用 `mjpython`）：空格暂停，左右键
+单步，R 重来，逗号和句号调速度。官方策略用 `-c g1_official_supermimic_motion --policy-dir ...`，
+`--condition mocap+turn-46` 是带着第一次上机那个刚体偏差的仿真。`--sim` 可以给多个。

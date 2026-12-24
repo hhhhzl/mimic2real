@@ -17,6 +17,9 @@ control are RoboJuDo's own, plus these disturbances (combined with "+"):
                rigid body 1 cm and 1 deg off its calibration, two 0.1-0.5 s occlusions per
                30 s) through mimic2real's own estimator (IMU + motion capture), as on the robot
   mocap_harsh  the same with 3 mm noise, 30 ms latency, 3 cm and 3 deg off, and a 1 s occlusion
+  turn<N>      with mocap or mocap_harsh: the rigid body's axes are also turned N degrees about
+               the pelvis's vertical from the calibration (turn-46: a rigid body made while the
+               robot hung 46 deg off the world's +x, as on the first robot session)
 
 and two presets: realistic = sensors+latency+gains+mocap, harsh = sensors+latency+gains+mass+
 friction+push+mocap_harsh. Without mocap the pelvis pose (used only by policies whose goal
@@ -43,6 +46,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sys
 import time
 from collections import deque
@@ -68,14 +72,20 @@ MOCAP = {
 }
 RIGID_BODY_OFFSET = np.array([0.0, 0.0, 0.10])  # the simulated rigid body's origin in the pelvis frame (m)
 MOCAP_RATE = 100.0
+TURN = re.compile(r"turn-?\d+(\.\d+)?")
 BODY_ID = 1
+
+
+def turn_of(parts):
+    """Degrees of the ``turn<N>`` part, 0 without one."""
+    return sum(float(p[4:]) for p in parts if TURN.fullmatch(p))
 
 
 def parts_of(condition):
     parts = []
     for name in condition.split("+"):
         parts.extend(PRESETS.get(name, (name,)))
-    unknown = [p for p in parts if p not in PARTS]
+    unknown = [p for p in parts if p not in PARTS and not TURN.fullmatch(p)]
     if unknown:
         raise ValueError(f"unknown condition parts {unknown}; known: {PARTS} and presets {tuple(PRESETS)}")
     return {p for p in parts if p != "nominal"}
@@ -118,7 +128,7 @@ def _small_rotation(rng, std_rad):
 class SimulatedMotive:
     """Frames of a rigid body on the pelvis, as Motive would stream them (a mocap source)."""
 
-    def __init__(self, rng, *, noise, latency, offset_error, rotation_error_deg, occlusions, duration):
+    def __init__(self, rng, *, noise, latency, offset_error, rotation_error_deg, occlusions, duration, turn_deg=0.0):
         from mimic2real.mocap import natnet
 
         self.natnet = natnet
@@ -130,6 +140,10 @@ class SimulatedMotive:
         self.true_offset = RIGID_BODY_OFFSET + offset_error * direction / np.linalg.norm(direction)
         axis = rng.normal(size=3)
         self.true_rotation = _axis_angle_quat(axis, np.radians(rotation_error_deg))
+        if turn_deg:
+            from mimic2real.deploy.official_supermimic import quat_multiply
+
+            self.true_rotation = quat_multiply(_axis_angle_quat((0.0, 0.0, 1.0), np.radians(turn_deg)), self.true_rotation)
         self.occlusions = []
         for count, shortest, longest in occlusions:
             for _ in range(count):
@@ -226,7 +240,7 @@ class Disturbances:
         mocap = [p for p in ("mocap_harsh", "mocap") if p in parts]
         self.motive = self.odometry = None
         if mocap and uses_pelvis_position:
-            self._start_mocap(MOCAP[mocap[0]], duration)
+            self._start_mocap(dict(MOCAP[mocap[0]], turn_deg=turn_of(parts)), duration)
         env.step = self.step
         env.get_data = self.get_data
 
@@ -390,6 +404,7 @@ def run_episode(config, motion, condition, seed, *, policy_dir=None, checkpoint=
         if trace is not None:
             traced.setdefault("pelvis_pos", []).append(env.data.qpos[:3].copy())
             traced.setdefault("pelvis_quat_wxyz", []).append(env.data.qpos[3:7].copy())
+            traced.setdefault("joint_pos", []).append(np.asarray(env.dof_pos, dtype=np.float64).copy())
             traced.setdefault("frame", []).append(frame)
             if disturbances.odometry is not None:
                 o = disturbances.odometry
@@ -438,7 +453,7 @@ def run_episode(config, motion, condition, seed, *, policy_dir=None, checkpoint=
         "wall_s": round(time.perf_counter() - started, 1),
     }
     if trace is not None:
-        np.savez(trace, **{k: np.asarray(v) for k, v in traced.items()})
+        np.savez(trace, joint_names=np.asarray(list(env.joint_names)), **{k: np.asarray(v) for k, v in traced.items()})
     env.shutdown()
     return report
 
@@ -574,7 +589,9 @@ def main():
     run.add_argument("--seed", type=int, default=1)
     run.add_argument("--steps", type=int, default=1500, help="at most this many 50 Hz ticks")
     run.add_argument("--no-clamp", action="store_true", help="do not clamp PD targets to the joint limits")
-    run.add_argument("--trace", type=Path, help="write per-tick pelvis and odometry arrays to this .npz")
+    run.add_argument("--trace", type=Path,
+                     help="write per-tick arrays to this .npz: the pelvis pose, the joint positions, the reference "
+                          "frame and the odometry (tools/compare_replay.py shows it beside a robot run)")
     many = commands.add_parser("sweep", help="policies x motions x conditions x seeds in parallel")
     many.add_argument("--out", required=True)
     many.add_argument("--policy", action="append", required=True,
