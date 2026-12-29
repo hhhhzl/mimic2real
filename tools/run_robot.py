@@ -13,6 +13,9 @@ and differs from the original in these points:
     and recorded every tick (mimic2real.mocap; docs/deployment.md, "Motion capture"); the
     record folder also gets natnet.raw, every packet as received, so the other rigid bodies
     (the balls) and loose markers are kept at Motive's full rate;
+  * with motion capture the rigid body's turn on the pelvis is checked: its tilt against the IMU's
+    before the start (a policy that reads the captured pose does not start when they differ), and
+    the whole turn from the run's own record at the end, printed and kept as mount.json;
   * --policy-dir picks the exported official SuperMimic policy, whose configs need --mocap-body;
   * SIGTERM, SIGHUP and SIGINT (Ctrl+C) damp the robot, hold the damping --stop-hold seconds and
     then exit, as L1+R1+A does; an error in the loop also damps before the program ends. So a
@@ -37,17 +40,20 @@ if platform.machine().startswith("aarch64"):
 import argparse
 import dataclasses
 import gc
+import json
 import logging
 import signal
 import sys
 import time
 from pathlib import Path
 
+import numpy as np
 import robojudo.pipeline
 from robojudo.config.config_manager import ConfigManager
 
 import mimic2real.deploy.g1_supermimic_cfg  # noqa: F401  (registers the configs)
-from mimic2real.deploy.tick_recorder import TickRecorder, check_record_dir, default_record_dir
+from mimic2real.deploy.tick_recorder import TickRecorder, check_record_dir, default_record_dir, load_record
+from mimic2real.mocap.mount import mount_report, tilt_difference_deg
 from mimic2real.mocap.odometry import MocapSettings
 from mimic2real.mocap.rotations import normalize, rotate
 
@@ -91,8 +97,9 @@ def parse_args():
                        help="the pelvis's axes in the rigid body's (a quaternion), as tools/mocap_mount_rotation.py "
                             "measures it from a run; the default takes the rigid body's axes for the pelvis's, "
                             "which holds only if it was made with the robot upright and facing the world's +x")
-    mocap.add_argument("--mocap-stop-on-loss", action="store_true",
-                       help="damp the robot when no tracked pose arrives for 0.1 s (for policies that use it)")
+    mocap.add_argument("--mocap-stop-on-loss", type=float, nargs="?", const=0.2, metavar="SECONDS",
+                       help="damp the robot once the newest tracked pose is this old (0.2 s if no number is given); "
+                            "without it a policy that reads the pose tracks on without position feedback")
     parser.add_argument("--stop-hold", type=float, default=2.0,
                         help="seconds the damping command is held after a stop signal, before the program exits")
     args = parser.parse_args()
@@ -200,7 +207,7 @@ def wait_for_fresh_state(env, age=FRESH_STATE_AGE, wait=FRESH_STATE_WAIT):
     The full garbage collection before the loop holds the interpreter lock for about 0.2 s on the
     robot's Orin, and the low-state and motion-capture threads cannot take messages meanwhile: the
     first tick then found the state 0.2 s old, past the 0.1 s state timeout, and damped the robot,
-    and found no tracked pose within 0.1 s (which damps with --mocap-stop-on-loss). Envs without
+    and found no tracked pose within its timeout (which can damp with --mocap-stop-on-loss). Envs without
     the check (the MuJoCo simulation) skip the wait; if the state stays old, the first tick's
     checks damp as before.
     """
@@ -220,6 +227,68 @@ def wait_for_fresh_state(env, age=FRESH_STATE_AGE, wait=FRESH_STATE_WAIT):
     deadline = time.monotonic() + wait
     while not ready() and time.monotonic() < deadline:
         time.sleep(0.002)
+
+
+LARGEST_TILT_DIFFERENCE_DEG = 2.0
+
+
+def rigid_body_tilt_off(env, seconds=0.5):
+    """Degrees between the captured pelvis's tilt and the IMU's, averaged over ``seconds``; None
+    without a tracked pose."""
+    odometry = env.mocap_odometry
+    captured, imu = [], []
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        odometry.update()
+        if odometry.is_valid:
+            captured.append(odometry.world_quaternion)
+            imu.append(np.array(env.low_state.imu_state.quaternion, dtype=np.float64))  # wxyz
+        time.sleep(0.02)
+    return tilt_difference_deg(np.array(captured), np.array(imu)) if captured else None
+
+
+def check_rigid_body_tilt(env, needs_pose):
+    """Refuse to start a policy that reads the captured pose when the rigid body is tilted on the
+    pelvis: then it was not made on an upright robot, and its heading is probably off as well,
+    which turns every position error the policy sees. Other policies only get the warning."""
+    if getattr(env, "mocap_odometry", None) is None:
+        return
+    off = rigid_body_tilt_off(env)
+    if off is None:
+        if needs_pose:
+            raise SystemExit("Not started: motion capture gives no tracked pose of the rigid body")
+        return
+    logger.info(f"Motion capture: the rigid body's tilt differs from the pelvis IMU's by {off:.1f} deg")
+    if off <= LARGEST_TILT_DIFFERENCE_DEG:
+        return
+    message = (f"the rigid body is tilted {off:.1f} deg on the pelvis (allowed {LARGEST_TILT_DIFFERENCE_DEG:g}): make it "
+               "again with the robot standing upright and facing the world's +x, or measure its turn with a policy "
+               "that does not read it (tools/mocap_mount_rotation.py) and pass --mocap-mount-rotation")
+    if needs_pose:
+        raise SystemExit(f"Not started: {message}")
+    logger.warning(f"Motion capture: {message}, before running a policy that reads the captured pose")
+
+
+def report_mount(folder):
+    """Measure the rigid body's turn on the pelvis from the run's own record, print it and keep it
+    as mount.json. Never raises: the run is over and its record is safe."""
+    try:
+        report = mount_report({Path(folder).name: load_record(folder)})
+    except Exception as exc:
+        logger.warning(f"Motion capture: the rigid body's turn on the pelvis was not measured ({exc})")
+        return None
+    (Path(folder) / "mount.json").write_text(json.dumps(report, indent=2) + "\n")
+    turn = report["rigid_body_turn_left_uncorrected"]
+    heading = f"{turn['yaw_deg']:.1f} deg about the vertical" if report["heading_measured"] else (
+        "not measured about the vertical (the pelvis tilted too little)")
+    line = (f"Motion capture: the rigid body is turned {heading}, pitch {turn['pitch_deg']:.1f}, "
+            f"roll {turn['roll_deg']:.1f} deg on the pelvis")
+    if report["within_limit"]:
+        logger.info(line)
+    else:
+        logger.error(f"{line}. CALIBRATION IS OFF: do not run a policy that reads the captured pose without "
+                     f"{report['run_robot_argument']}")
+    return report
 
 
 STOP_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
@@ -285,7 +354,15 @@ def main():
     # stalled the control loop and the command writer thread together.
     gc.collect()
     gc.freeze()
-    wait_for_fresh_state(getattr(pipeline, "env", None))
+    env = getattr(pipeline, "env", None)
+    wait_for_fresh_state(env)
+    try:
+        check_rigid_body_tilt(env, needs_pose=getattr(cfg, "mocap_required", False))
+    except SystemExit as exc:
+        close_pipeline(pipeline)
+        if recorder is not None:
+            recorder.close(str(exc))
+        raise
 
     stop = StopSignals()
     stop.install()
@@ -346,9 +423,14 @@ def main():
         try:
             close_pipeline(pipeline)
         finally:
+            odometry = getattr(env, "mocap_odometry", None)
             if recorder is not None:
                 folder = recorder.close(exit_reason)
                 logger.info(f"Tick record: {recorder.n_ticks} ticks in {folder} ({exit_reason})")
+                if odometry is not None and recorder.n_ticks:
+                    report_mount(folder)
+            for problem in odometry.problems() if odometry is not None else ():
+                logger.warning(f"Motion capture: {problem}")
 
 
 if __name__ == "__main__":

@@ -262,6 +262,45 @@ def test_alignment_moves_the_reference_onto_the_robot(tmp_path):
     np.testing.assert_allclose(later[:2], step[:2], atol=1e-6)
 
 
+def _quat(axis, angle):
+    return np.concatenate(([math.cos(angle / 2)], math.sin(angle / 2) * np.asarray(axis, dtype=float)))
+
+
+def test_the_goals_pelvis_takes_tilt_from_the_imu_and_heading_from_capture():
+    pelvis = om.CapturedPelvis()
+    tilt = om.quat_multiply(_quat([0, 1, 0], 0.2), _quat([1, 0, 0], -0.1))
+    true = om.quat_multiply(_quat([0, 0, 1], 1.3), tilt)
+    imu = om.quat_multiply(_quat([0, 0, 1], -0.7), true)  # the IMU's heading has its own origin
+    np.testing.assert_allclose(om.quat_matrix(pelvis.orientation(imu, true, True)), om.quat_matrix(true), atol=1e-9)
+    # A rigid body tilted on the pelvis: the tilt stays the IMU's, the heading is the captured one.
+    captured = om.quat_multiply(true, _quat([1, 0, 0], 0.07))
+    mixed = pelvis.orientation(imu, captured, True)
+    up = np.array([0.0, 0.0, 1.0])
+    np.testing.assert_allclose(om.quat_apply(om.quat_conjugate(mixed), up),
+                               om.quat_apply(om.quat_conjugate(true), up), atol=1e-9)
+    assert abs(float(mixed @ true)) > math.cos(0.01)
+    # Lost: the captured orientation is stale and the IMU carries the heading on.
+    pelvis.orientation(imu, true, True)
+    step = _quat([0, 0, 1], 0.4)
+    np.testing.assert_allclose(
+        om.quat_matrix(pelvis.orientation(om.quat_multiply(step, imu), true, False)),
+        om.quat_matrix(om.quat_multiply(step, true)), atol=1e-9)
+
+
+def test_the_position_error_is_let_go_while_capture_is_lost():
+    pelvis = om.CapturedPelvis(release=0.1, resume=0.2, dt=0.02)
+    robot, reference = np.array([1.0, 2.0, 0.75]), np.array([1.2, 2.0, 0.78])
+    np.testing.assert_allclose(pelvis.position(robot, reference, True), robot, atol=1e-12)
+    errors = []
+    for k in range(8):  # the reference walks on, the captured position is stale
+        moving = reference + np.array([0.05 * k, 0, 0])
+        errors.append(moving - pelvis.position(robot, moving, False))
+    np.testing.assert_allclose([e[0] for e in errors], [0.16, 0.12, 0.08, 0.04, 0, 0, 0, 0], atol=1e-9)
+    # Back, 0.5 m off: the error comes in over 0.2 s, then the position is the captured one.
+    back = [reference - pelvis.position(reference - [0.5, 0, 0], reference, True) for _ in range(12)]
+    np.testing.assert_allclose([e[0] for e in back], np.minimum(np.arange(1, 13) * 0.05, 0.5), atol=1e-9)
+
+
 # -- the RoboJuDo policy -------------------------------------------------------------------
 @pytest.fixture
 def policy_setup(tmp_path):
@@ -278,7 +317,7 @@ def policy_setup(tmp_path):
     return configs, OfficialSuperMimicMotionPolicy, folder, arrays
 
 
-def _env_data(default, position=(0.0, 0.0, 0.78), quat_xyzw=(0, 0, 0, 1), odom=None):
+def _env_data(default, position=(0.0, 0.0, 0.78), quat_xyzw=(0, 0, 0, 1), odom=None, valid=None):
     from box import Box
 
     data = {
@@ -290,6 +329,8 @@ def _env_data(default, position=(0.0, 0.0, 0.78), quat_xyzw=(0, 0, 0, 1), odom=N
     }
     if odom is not None:
         data["odom_quat"] = np.asarray(odom, dtype=np.float32)
+    if valid is not None:
+        data["odom_valid"] = valid
     return Box(data)
 
 
@@ -324,3 +365,33 @@ def test_policy_on_the_robot_needs_the_motion_capture_pose(policy_setup, tmp_pat
     real = configs.g1_official_supermimic_motion_real
     assert real.model_fields["mocap_required"].default is True
     assert real.model_fields["policy"].default.require_odometry is True
+
+
+def test_policy_tracks_on_without_position_feedback_while_capture_is_lost(policy_setup, tmp_path):
+    configs, cls, folder, _ = policy_setup
+    motion = write_motion(tmp_path / "m.npz")
+    cfg = configs.G1OfficialSuperMimicPolicyCfg(policy_dir=folder, motion_file=motion, require_odometry=True,
+                                                capture_release_s=0.1, capture_resume_s=0.1)
+    policy = cls(cfg)
+
+    def error(position, valid):
+        """The goal's position error at the current frame, and the reference's next one relative to it."""
+        obs, _ = policy.get_observation(
+            _env_data(policy.default_dof_pos, position=position, odom=(0, 0, 0, 1), valid=valid), {})
+        policy.post_step_callback([])
+        return obs[930 + 580:930 + 583]
+
+    height = policy.motion.root_pos[0, 2]
+    # Capture lost at the start: the reference goes to the last position, and moves to the robot when it is back.
+    np.testing.assert_allclose(error((3.0, 0.0, height), False), 0, atol=1e-5)
+    np.testing.assert_allclose(error((3.4, 0.1, height), True)[:2], 0, atol=1e-5)
+    start = policy.motion.root_pos[1]
+    turn = policy.goal.heading
+    for k in range(2, 12):  # tracked, 0.1 m to the side of the reference
+        path = om.quat_apply(turn, policy.motion.root_pos[k] - start) + [3.4, 0.1, height]
+        seen = error(path - [0.0, 0.1, 0.0], True)
+    assert seen[1] == pytest.approx(0.1, abs=1e-4)
+    stale = path - [0.0, 0.1, 0.0]
+    lost = [error(stale, False) for _ in range(8)]
+    np.testing.assert_allclose(lost[-1], 0, atol=1e-5)  # not the growing distance to the stale position
+    assert max(np.abs(e).max() for e in lost) <= 0.11

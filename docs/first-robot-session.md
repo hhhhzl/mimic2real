@@ -46,7 +46,20 @@
   约 0.6 m 以内奖励骨盆位置。
 - 长时间遮挡、动捕位姿一直停在旧值时它会摔：目标是按过时的位置算的。
 
-所以官方策略只吊着跑，加 `--mocap-stop-on-loss`，并且先量好刚体偏移（第 3 步）。
+**这一条上机之后改掉了。** 现在丢了动捕就不再追位置（第 4 步）。仿真检查里的动捕数据流也换成了
+第一次上机的实测值：120 Hz，每 5 秒停 80 毫秒，苛刻的一档还有 0.7 秒遮挡和 1.8 秒、4 秒的网络停顿。
+10 万次按新的程序重跑了同样的 33 段（最远结束距离的中位 / 最大，m）：
+
+| 条件 | 摔倒，原来的处理 | 摔倒，现在 | 站姿动作的结束距离 | 走路动作的结束距离 |
+|---|---|---|---|---|
+| 只加动捕误差 | 0 | 0 | 0.07 / 3.9 | 0.75 / 1.9 |
+| 只加苛刻的动捕误差 | 33 | 0 | 0.11 / 4.6 | 1.9 / 4.9 |
+| 动捕误差，再丢 4 秒 | 33 | 0 | 0.07 / 4.3 | 2.3 / 4.3 |
+| 接近真机的全部扰动 | – | 0 | 0.06 / 5.4 | 0.06 / 0.4 |
+| 苛刻的全部扰动（加推搡、低摩擦、加重） | – | 4 | 1.1 / 5.4 | 0.3 / 0.9 |
+
+走远还在：没有扰动时最远也有 1.7 m，这要靠重新训练。所以官方策略只吊着跑，并且先量好刚体偏移
+（第 3 步）。
 
 ## 文件
 
@@ -272,25 +285,26 @@ LowState 是 1 kHz，约 5 % 的消息会以同一个 tick 收到两次（算在
    ```
 
    用 `stand_home` 第 200 到 600 帧（保持站姿）里有新动捕位姿的拍：`ticks_used` 应该在 400 左右，
-   是 0 说明那段时间动捕位姿没有及时到达。Z 取 `mount_z_from_joints_m`：按关节角算出双脚平踩
+   是 0 说明那段时间没有新的动捕位姿。Z 取 `mount_z_from_joints_m`：按关节角算出双脚平踩
    地面时骨盆的高度，减去刚体的高度。`mount_z_from_reference_m` 假定机器人站得和参考一样高
    （0.773 m）；第一次上机时机器人实际低 9 mm，两个数是 0.080 和 0.090。之后每次运行都带
    `--mocap-mount <X> <Y> <Z>`。官方策略的目标直接用骨盆高度；Z 不对的话，身体倾斜 20° 还会让
    跟踪点横向偏 3 cm。
 
 10. **量刚体相对骨盆转了多少**（跑读动捕位姿的策略之前必须做）。发布权重不读动捕，先用它跑
-    一个骨盆会前后、左右都倾斜的动作（`stand_side_left` 或 `stand_duck_shallow`），然后在机器人上算：
+    一个骨盆会前后、左右都倾斜的动作（`stand_side_left` 或 `stand_duck_shallow`）。
 
-    ```bash
-    R shell -- bash -c '.venv-deploy/bin/python tools/mocap_mount_rotation.py outputs/robot_logs/$(ls -t outputs/robot_logs | head -1)'
-    ```
+    - **启动时：** 程序先比较半秒刚体和 IMU 的倾斜。差 2° 以上，说明刚体不是在机器人站直时建的：
+      读动捕位姿的策略会拒绝启动，发布权重只给警告。这时重建刚体最省事。
+    - **结束时：** 程序用这次的记录算出刚体的转角，打印在日志最后，并存成记录文件夹里的
+      `mount.json`。超过 5° 时是一行 `CALIBRATION IS OFF` 的错误，后面跟着下一次启动要加的参数
+      `--mocap-mount-rotation W X Y Z`。
 
     它逐拍比较 IMU 测到的骨盆倾斜和动捕位姿里的倾斜：刚体绕竖轴转了多少，前倾在刚体坐标里
-    就有多少变成侧倾。输出里 `rigid_body_turn_left_uncorrected` 是还没修正的偏差
-    （`yaw_deg` 是绕竖轴的），`run_robot_argument` 是下一次启动要加的参数
-    `--mocap-mount-rotation W X Y Z`。出现 `warning` 说明这次运行骨盆倾斜得不够，换一个动作，或者
-    把吊着的机器人用手前后左右各扳十几度（程序在任何模式下都记录，不用按 X）。加上参数再跑
-    一次同样的动作复查：`yaw_deg` 应该在 ±2° 以内。仿真里官方策略的站立动作偏到 10° 没有影响，
+    就有多少变成侧倾。显示 `not measured about the vertical` 说明这次运行骨盆倾斜得不够，换一个
+    动作，或者把吊着的机器人用手前后左右各扳十几度（程序在任何模式下都记录，不用按 X）。加上参数
+    再跑一次同样的动作复查：`mount.json` 里的 `yaw_deg` 应该在 ±2° 以内。想把几次运行合起来算，用
+    `tools/mocap_mount_rotation.py <记录文件夹> <记录文件夹> ...`。仿真里官方策略的站立动作偏到 10° 没有影响，
     行走从 5° 起就更偏，20° 起侧步会走飞。
 
 11. **其余动作。** 同一条命令，只改 `--motion` 和 `--label`，按这个顺序：
@@ -309,21 +323,22 @@ LowState 是 1 kHz，约 5 % 的消息会以同一个 tick 收到两次（算在
 ## 4. 官方策略：先 10 万次，再 5 万次，只吊着跑
 
 ```bash
-R start --label 100k-<motion> -- -c g1_official_supermimic_motion_real --policy-dir policies/official_supermimic_100k --motion data/motions/first_session/<motion>.npz --mocap-body <ID> --mocap-relayed --mocap-mount <X> <Y> <Z> --mocap-mount-rotation <W> <X> <Y> <Z> --mocap-stop-on-loss
+R start --label 100k-<motion> -- -c g1_official_supermimic_motion_real --policy-dir policies/official_supermimic_100k --motion data/motions/first_session/<motion>.npz --mocap-body <ID> --mocap-relayed --mocap-mount <X> <Y> <Z> --mocap-mount-rotation <W> <X> <Y> <Z>
 ```
 
 - `--mocap-mount-rotation` 用第 3 步第 10 小步量出的值。不加它，程序把刚体的坐标轴当成骨盆的：
   策略看到的位置误差方向和参考的行进方向都会转一个角度。
-
-- 没有 `--mocap-body` 程序不启动；某一拍没有动捕位姿，策略就停。加了 `--mocap-stop-on-loss`
-  后，0.1 秒收不到跟踪位姿就让机器人进阻尼；仿真里两份导出在位姿停在旧值时都会摔。这个检查在
-  按 Y 之前（被动模式）也生效：那时丢了动捕，程序停在阻尼模式，位姿回来后照常按 Y。骨盆的
-  标记点不要被人、绳子或机器人自己的手臂挡住。
+- 没有 `--mocap-body` 程序不启动；刚体的倾斜和 IMU 差 2° 以上也不启动。
+- **丢了动捕：** 最新的位姿超过 0.2 秒，策略就不再追位置，只跟姿态，朝向角用陀螺仪接着算；位姿
+  回来后用 0.5 秒接回位置误差。丢失期间机器人会像发布权重那样慢慢漂开，仿真里丢 4 秒没有摔过。
+  想在丢失太久时让机器人进阻尼，加 `--mocap-stop-on-loss <秒数>`；这个检查在按 Y 之前（被动
+  模式）也生效。骨盆的标记点仍然不要被人、绳子或机器人自己的手臂挡住。
 - 顺序：`stand_home`、`stand_side_right`、`stand_side_left`、`stand_duck_shallow`、
   `stand_retreat`（仿真里最常走远的一个）、`stand_side_left_then_side_right`，然后是速率和编辑。
   站姿动作都能回到胶带位置后，再跑走路的。
 - 参考已经停下（程序之后的保持段），机器人还在往外迈步、离胶带超过 0.5 m 时按 B：这就是仿真
-  里看到的走远。日志出现 `Odometry has no fresh pose` 时，下一次运行前先检查标记点。
+  里看到的走远。日志出现 `Odometry has no fresh pose` 时，下一次运行前先看程序结束时列出的问题：
+  `Frames waited up to ... s in the network` 是网络停顿，标记点没有问题；没有这一句才去检查标记点。
 - 仿真的预期：站姿动作结束时离胶带只有几厘米。
 - 再用 `--policy-dir policies/official_supermimic_50k` 跑一遍，label 里写 `50k`。
 

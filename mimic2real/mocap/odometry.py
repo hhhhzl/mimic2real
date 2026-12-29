@@ -14,8 +14,10 @@ moment and gives it in RoboJuDo's conventions:
 - ``quat``: the pelvis orientation in the born-place frame, x y z w.
 
 ``world_position`` and ``world_quaternion`` keep the estimate in Motive's frame, for the
-record. ``is_valid`` is False before the first tracked pose and when none has arrived for
-``timeout`` seconds; in between, frames Motive drops are bridged with the IMU.
+record. ``is_valid`` is False before the first tracked pose and when the newest one was
+captured more than ``timeout`` seconds ago; until then the estimate is carried on with the
+IMU. The capture time comes from Motive's own stamps (``capture_clock``), so a frame that
+waited in the network counts as old, however recently it arrived.
 
 The other rigid bodies in the stream (the balls, say) are kept too: ``others`` holds each
 one's newest pose, its frame counts and its speed. With ``settings.raw_log`` every packet is
@@ -38,6 +40,7 @@ from pathlib import Path
 import numpy as np
 
 from mimic2real.mocap import natnet
+from mimic2real.mocap.capture_clock import CaptureClock
 from mimic2real.mocap.pelvis import G1_PELVIS_IMU_OFFSET, PelvisEstimator, PelvisSettings
 from mimic2real.mocap.rotations import IDENTITY, conjugate, multiply, normalize, rotate, yaw
 
@@ -57,8 +60,8 @@ class MocapSettings:
     imu_offset: tuple = G1_PELVIS_IMU_OFFSET  # the pelvis IMU in the pelvis frame (m)
     imu_rotation: tuple = tuple(IDENTITY)  # the IMU frame in the pelvis frame (wxyz)
     position_std: float = 0.001  # m, one motion-capture position
-    timeout: float = 0.1  # s without a tracked pose: not valid
-    stop_on_loss: bool = False  # the environment stops the robot when not valid (for policies that need it)
+    timeout: float = 0.2  # s since the capture of the newest tracked pose: not valid
+    stop_on_loss: float | None = None  # s without a tracked pose after which the environment stops the robot
     wait: float = 5.0  # s the environment waits for the first tracked pose
     raw_log: str | None = None  # file for every NatNet packet as received: all rigid bodies and markers
 
@@ -67,6 +70,8 @@ class MocapSettings:
         return PelvisSettings(**{k: getattr(self, k) for k in names if hasattr(self, k)})
 
 
+TOO_LATE = 0.5  # s: frames older than this on arrival are counted and left out
+WAITED = 0.05  # s: a frame that waited this long in the network counts as delayed
 OTHER_SPEED_GAP = 0.1  # s: an other body's speed only between tracked poses this close
 
 
@@ -115,14 +120,18 @@ class MocapOdometry:
                 data_port=settings.data_port,
                 command_port=settings.command_port,
                 tap=None if self.raw is None else self.raw.write,
+                clock=clock,
             )
         self.source = source
-        self.counts = {"frames": 0, "skipped": 0, "untracked": 0, "absent": 0, "errors": 0}
+        self.capture_clock = CaptureClock()
+        self.counts = {"frames": 0, "skipped": 0, "untracked": 0, "absent": 0, "errors": 0, "delayed": 0, "too_late": 0}
+        self.longest_wait = 0.0  # s the longest a frame waited in the network
         self.others: dict[int, OtherBody] = {}
         self._last_number = None
         self._latencies: list[float] = []
         self._zero = None  # (inverse yaw quaternion, floor position) of the born place
         self._valid = False
+        self._lost_for = math.inf
         self._estimate = None
         self._pos = np.zeros(3)
         self._lin_vel = np.zeros(3)
@@ -158,13 +167,17 @@ class MocapOdometry:
         """Read what has arrived (the receiver thread calls this)."""
         now = self.clock()
         for frame in self.source.poll(now):
-            self._take(frame, now)
+            self._take(frame, now if frame.received is None else frame.received)
 
     def _take(self, frame, received):
         self.counts["frames"] += 1
         if self._last_number is not None and frame.number > self._last_number + 1:
             self.counts["skipped"] += frame.number - self._last_number - 1
         self._last_number = frame.number
+        captured = self.capture_clock.captured(frame, received)
+        waited = self.capture_clock.waited
+        self.longest_wait = max(self.longest_wait, waited)
+        self.counts["delayed"] += waited > WAITED
         body = None
         for b in frame.bodies:
             if b.id == self.settings.body_id:
@@ -179,7 +192,10 @@ class MocapOdometry:
             return
         if len(self._latencies) < 100_000:
             self._latencies.append(frame.latency)
-        self.estimator.add_capture(received - frame.latency, received, frame.number, body.position, body.quaternion)
+        if received - captured > TOO_LATE:  # a pause's backlog: only its end is worth the time it takes
+            self.counts["too_late"] += 1
+            return
+        self.estimator.add_capture(captured, received, frame.number, body.position, body.quaternion)
 
     def _take_other(self, b, frame, received):
         other = self.others.get(b.id)
@@ -216,7 +232,8 @@ class MocapOdometry:
     def update(self, now=None):
         now = self.clock() if now is None else now
         estimate = self.estimator.estimate(now)
-        self._valid = estimate is not None and now - estimate.received <= self.settings.timeout
+        self._lost_for = math.inf if estimate is None else max(0.0, now - estimate.captured)
+        self._valid = self._lost_for <= self.settings.timeout
         if not self._valid:
             return
         self._estimate = estimate
@@ -233,10 +250,14 @@ class MocapOdometry:
 
     def set_zero(self):
         """Make the current pelvis heading and floor position the born place."""
-        estimate = self.estimator.estimate(self.clock())
+        self.update()
+        estimate = self._estimate
         if estimate is None:
             logger.error("[MocapOdometry] set_zero: no tracked pose yet; the born place stays Motive's origin")
             return
+        if not self._valid:
+            logger.warning(f"[MocapOdometry] set_zero: no tracked pose for {self._lost_for:.1f} s; "
+                           "the born place is the last one")
         origin = estimate.position.copy()
         origin[2] = 0.0
         self._zero = (conjugate(_yaw_quaternion(estimate.quaternion)), origin)
@@ -257,6 +278,11 @@ class MocapOdometry:
     @property
     def is_valid(self):
         return self._valid
+
+    @property
+    def lost_for(self):
+        """Seconds from the capture of the newest tracked pose to the last ``update``."""
+        return self._lost_for
 
     @property
     def pos(self):
@@ -308,6 +334,7 @@ class MocapOdometry:
                 "p99": round(float(np.percentile(latency, 99)) * 1e3, 2),
             },
         }
+        out["longest_network_wait_ms"] = round(self.longest_wait * 1e3, 1)
         describe = getattr(self.source, "describe", None)
         if describe is not None:
             out["source"] = describe()
@@ -325,6 +352,9 @@ class MocapOdometry:
                        f"(rigid bodies in it: {seen}).")
         elif c["frames"] and c["untracked"] and c["untracked"] + c["absent"] == c["frames"]:
             out.append(f"Rigid body {self.settings.body_id} is never tracked: are its markers seen?")
+        if self.longest_wait > self.settings.timeout:
+            out.append(f"Frames waited up to {self.longest_wait:.2f} s in the network ({c['delayed']} of {c['frames']} over "
+                       f"{WAITED * 1e3:.0f} ms): the pose was lost meanwhile although the markers may have been seen.")
         return out
 
     def close(self):

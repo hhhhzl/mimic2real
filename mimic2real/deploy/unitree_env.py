@@ -331,9 +331,11 @@ class UnitreeSdkEnv(Environment):
                 logger.warning(f"[UnitreeSdkEnv] motion capture: no tracked pose for {odometry.settings.timeout} s; "
                                "base position and velocity held")
             self._mocap_was_valid = valid
-        if not valid and odometry.settings.stop_on_loss and self.enabled:
+        limit = odometry.settings.stop_on_loss
+        if limit is not None and odometry.lost_for > limit and self.enabled:
             self.command_damping(self.cfg_env.unitree.shutdown_damping)
-            raise RuntimeError("UnitreeSdkEnv lost motion capture (stop_on_loss); damping commands were sent")
+            raise RuntimeError(f"UnitreeSdkEnv lost motion capture for {odometry.lost_for:.2f} s (stop_on_loss "
+                               f"{limit} s); damping commands were sent")
 
     def get_data(self):
         """RoboJuDo's environment data; with motion capture also ``odom_quat`` (the pelvis

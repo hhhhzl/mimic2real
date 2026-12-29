@@ -1,9 +1,9 @@
 """OptiTrack Motive's NatNet stream, read off the wire (stdlib and numpy).
 
 Copied from our internal deployment code (``deploy/real/natnet.py``, commit 2a192637),
-with its ``Body`` and ``Frame`` moved in here, ``NatNetSource.sockets`` added, and two
-encoders at the end (``frame_packet``, ``server_info_packet``), which the DDS simulator uses
-to stand in for Motive.
+with its ``Body`` and ``Frame`` moved in here, ``NatNetSource.sockets``, the frames' stamps and
+a receive time per packet added, and two encoders at the end (``frame_packet``,
+``server_info_packet``), which the DDS simulator uses to stand in for Motive.
 
 Layout: NatNet 4.1 and later, where every section of a frame of data starts with its count
 and its size in bytes, so the sections not read here (marker sets, skeletons, assets, force
@@ -13,8 +13,9 @@ plates, devices) are skipped whole. From a frame `parse` keeps
   the tracking flag;
 - the loose markers: the labeled-marker section's unlabeled, unoccluded markers, or the
   legacy unlabeled section when the labeled one is empty;
-- the latency, camera mid-exposure to transmit, once the server's clock frequency is known
-  (it comes with `NAT_SERVERINFO`, the answer to a connect).
+- the times of mid-exposure and of transmission on the server's clock, and the latency between
+  them, once that clock's frequency is known (it comes with `NAT_SERVERINFO`, the answer to a
+  connect).
 
 The connect asks for the 4.1 bitstream, as the NatNet SDK's own client does; a server older
 than 4.1 is refused instead of misread.
@@ -50,6 +51,9 @@ class Frame:
     markers: np.ndarray = field(default_factory=lambda: np.zeros((0, 3)))  # [N, 3]
     latency: float = 0.0  # s, camera mid-exposure to leaving Motive
     timestamp: float = float("nan")  # s, Motive's own clock for this frame
+    exposure: float = float("nan")  # s, camera mid-exposure on the server's high-resolution clock
+    transmit: float = float("nan")  # s, leaving Motive on the same clock
+    received: float | None = None  # s, this host's clock when the packet was read
 
 
 CONNECT, SERVER_INFO, FRAME_OF_DATA, KEEP_ALIVE = 0, 1, 7, 10
@@ -106,7 +110,7 @@ def _section(data, offset):
 
 def parse(data, frequency=None):
     """A ``Frame`` from a NatNet packet, or None for other messages.
-    ``frequency``: the server's clock (Hz), for the latency (else 0)."""
+    ``frequency``: the server's clock (Hz), for the latency (else 0) and the stamps (else nan)."""
     message, _ = struct.unpack_from("<HH", data, 0)
     if message != FRAME_OF_DATA:
         return None
@@ -154,6 +158,8 @@ def parse(data, frequency=None):
         exposure, _, transmit = struct.unpack_from("<QQQ", data, offset + 16)
         if transmit >= exposure:
             frame.latency = (transmit - exposure) / frequency
+            if transmit:
+                frame.exposure, frame.transmit = exposure / frequency, transmit / frequency
     return frame
 
 
@@ -195,7 +201,9 @@ class NatNetSource:
     keep-alives); with no ``server`` either, it only listens on the data
     port, for packets a relay forwards (``tools/natnet_relay.py``).
     ``tap(received, packet)``, if given, sees every packet before it is
-    parsed (``RawLog.write`` records them)."""
+    parsed (``RawLog.write`` records them). ``clock``, if given, is read for
+    every packet: reading a packet can wait for the interpreter lock, and one
+    time for all packets of a poll was up to 30 ms before some of them came."""
 
     def __init__(
         self,
@@ -207,7 +215,9 @@ class NatNetSource:
         command_port=COMMAND_PORT,
         keep_alive=1.0,
         tap=None,
+        clock=None,
     ):
+        self.clock = clock
         self.local_ip, self.server, self.multicast = local_ip, server, multicast
         self.data_port, self.command_port = int(data_port), int(command_port)
         self.keep_alive, self.tap = keep_alive, tap
@@ -292,8 +302,9 @@ class NatNetSource:
         for socket_, sock in (("command", self._command), ("data", self._data)):
             for packet in _drain(sock):
                 self.received[socket_] += 1
+                received = now if self.clock is None else self.clock()
                 if self.tap is not None:
-                    self.tap(now, packet)
+                    self.tap(received, packet)
                 try:
                     info = parse_server_info(packet)
                     frame = parse(packet, self.frequency)
@@ -309,6 +320,7 @@ class NatNetSource:
                             "read in the 4.1 layout or later"
                         )
                 if frame is not None:
+                    frame.received = received
                     frames.append(frame)
         unicast = now is not None and not self.multicast and self.keep_alive
         if unicast and (

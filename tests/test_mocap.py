@@ -11,7 +11,8 @@ import numpy as np
 import pytest
 
 from mimic2real.mocap import natnet
-from mimic2real.mocap.mount import correction_from_gravity
+from mimic2real.mocap.capture_clock import CaptureClock
+from mimic2real.mocap.mount import correction_from_gravity, mount_report, tilt_difference_deg
 from mimic2real.mocap.odometry import MocapOdometry, MocapSettings
 from mimic2real.mocap.pelvis import PelvisEstimator, PelvisSettings
 from mimic2real.mocap.rotations import conjugate, from_rotation_vector, multiply, normalize, rotate, yaw
@@ -46,7 +47,9 @@ def test_a_frame_round_trips_with_its_latency():
     np.testing.assert_allclose(first.quaternion, q, atol=1e-6)  # sent xyzw, kept wxyz
     np.testing.assert_allclose(frame.markers, [[3.0, 0.0, 1.5]], atol=1e-6)
     assert frame.latency == pytest.approx(0.0067)
-    assert natnet.parse(packet).latency == 0.0  # clock unknown until the server describes itself
+    assert (frame.exposure, frame.transmit) == pytest.approx((0.0001, 0.0068))
+    unknown = natnet.parse(packet)  # clock unknown until the server describes itself
+    assert unknown.latency == 0.0 and np.isnan(unknown.exposure) and np.isnan(unknown.transmit)
 
     info = natnet.parse_server_info(natnet.server_info_packet(10_000_000))
     assert info.frequency == 10_000_000 and info.supported and not info.multicast
@@ -76,6 +79,62 @@ def test_a_relayed_stream_arrives_over_udp():
     assert [f.number for f in frames] == [1, 2, 4]
     assert source.info.frequency == 1_000_000
     assert frames[-1].latency == pytest.approx(0.005)
+
+
+def test_every_packet_is_stamped_when_it_is_read():
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    ticks = iter(range(100))
+    taps = []
+    source = natnet.NatNetSource("127.0.0.1", multicast=None, data_port=port, clock=lambda: float(next(ticks)),
+                                 tap=lambda received, packet: taps.append(received))
+    source.open()
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+            for n in range(3):
+                sender.sendto(natnet.frame_packet(n), ("127.0.0.1", port))
+        time.sleep(0.05)
+        frames = source.poll(-1.0)  # one poll, begun long before
+    finally:
+        source.close()
+    assert [f.received for f in frames] == taps == [0.0, 1.0, 2.0]
+
+
+# -- when a frame was captured -------------------------------------------------------
+def stamped(number, captured, *, latency=0.027, ahead=5000.0, bodies=()):
+    """A frame captured at ``captured`` on the host's clock, stamped by a clock ``ahead`` of it."""
+    exposure = captured + ahead
+    return natnet.Frame(number, list(bodies), latency=latency, exposure=exposure, transmit=exposure + latency)
+
+
+def test_a_frame_that_waited_in_the_network_is_known_to_be_old():
+    clock = CaptureClock()
+    network = 0.004  # shows in no stamp: every capture time is late by it
+    for n in range(100):
+        captured = n / 120
+        assert clock.captured(stamped(n, captured), captured + 0.027 + network) == pytest.approx(captured + network)
+    # The network stops for 2 s, then delivers everything at once.
+    end = 100 / 120 + 2.0
+    for n in range(100, 340):
+        captured = n / 120
+        assert clock.captured(stamped(n, captured), end + 0.027 + network) == pytest.approx(captured + network, abs=1e-3)
+    assert clock.waited < 0.02  # the last one hardly waited
+    assert clock.captured(stamped(400, 5.0), 5.0 + 0.5) == pytest.approx(5.0 + network, abs=1e-3)
+    assert clock.waited == pytest.approx(0.5 - 0.027 - network, abs=1e-3)
+
+
+def test_the_capture_clock_follows_drift_and_a_restarted_server():
+    clock = CaptureClock()
+    for n in range(12000):  # 100 s; Motive's clock runs 50 parts in a million slow
+        captured = n / 120
+        frame = stamped(n, captured, ahead=5000.0 - 5e-5 * captured)
+        estimate = clock.captured(frame, captured + 0.027)
+    assert estimate == pytest.approx(captured, abs=1e-3)
+    restarted = clock.captured(stamped(0, 101.0, ahead=-90.0), 101.0 + 0.027)
+    assert restarted == pytest.approx(101.0, abs=1e-3) and clock.waited == 0.0
+    # A source without stamps says how old the frame is, or nothing.
+    assert CaptureClock().captured(natnet.Frame(1, latency=0.01), 7.0) == pytest.approx(6.99)
 
 
 # -- the pelvis estimate -------------------------------------------------------------
@@ -176,6 +235,43 @@ def test_the_rigid_bodys_turn_on_the_pelvis_is_measured_from_tilts():
     still = [multiply(pelvis[0], turn)] * 100
     _, report = correction_from_gravity(np.array(still), np.array([imu[0]] * 100))
     assert max(report["tilt_spread_deg"]) < 1e-6
+    # What can be compared before a run: the tilt. On an upright robot that is the mount's own ...
+    upright = np.array([[1.0, 0, 0, 0]] * 20)
+    assert tilt_difference_deg(np.array([turn] * 20), upright) == pytest.approx(np.hypot(1.0, 3.0), abs=0.01)
+    # ... and on a tilted one a turn about the vertical shows too: 2 sin(23 deg) of the tilt.
+    tilted = from_rotation_vector([0, np.radians(6.0), 0])
+    turned = multiply(tilted, from_rotation_vector([0, 0, np.radians(-46.0)]))
+    assert tilt_difference_deg(np.array([turned]), np.array([tilted])) == pytest.approx(4.69, abs=0.02)
+    assert tilt_difference_deg(np.array(imu), np.array(pelvis)) < 1e-6  # the IMU's own heading does not
+
+
+class Record(dict):
+    def __init__(self, capture, imu, mount=(1.0, 0.0, 0.0, 0.0)):
+        n = len(capture)
+        super().__init__(odom_source=np.full(n, 6), mocap_age_ns=np.full(n, 40e6), mocap_quat_wxyz=np.array(capture),
+                         imu_quat_wxyz=np.array(imu))
+        self.manifest = {"mocap": {"settings": {"mount_rotation": list(mount)}}}
+
+
+def test_the_mount_report_of_a_run_names_the_correction():
+    # Tilts in one direction only are enough for the heading.
+    pelvis = [from_rotation_vector([0, 0.12 * np.sin(k / 9), 0]) for k in range(300)]
+    turn = from_rotation_vector([0, 0, np.radians(-46.0)])
+    report = mount_report({"run": Record([multiply(q, turn) for q in pelvis], pelvis)})
+    assert report["heading_measured"] and not report["within_limit"]
+    assert report["rigid_body_turn_left_uncorrected"]["yaw_deg"] == pytest.approx(46.0, abs=0.1)
+    correction = [float(v) for v in report["run_robot_argument"].split()[1:]]
+    np.testing.assert_allclose(correction, from_rotation_vector([0, 0, np.radians(46.0)]), atol=1e-4)
+    # The next run, started with it, has nothing left; its argument is the one it was started with.
+    after = mount_report({"run": Record(pelvis, pelvis, mount=correction)})
+    assert after["within_limit"]
+    np.testing.assert_allclose([float(v) for v in after["run_robot_argument"].split()[1:]], correction, atol=1e-4)
+    still = mount_report({"run": Record([multiply(pelvis[0], turn)] * 100, [pelvis[0]] * 100)})
+    assert not still["heading_measured"] and "heading is not" in still["warning"]
+    with pytest.raises(ValueError, match="another --mocap-mount-rotation"):
+        mount_report({"a": Record(pelvis, pelvis), "b": Record(pelvis, pelvis, mount=correction)})
+    with pytest.raises(ValueError, match="only 10 ticks"):
+        mount_report({"a": Record(pelvis[:10], pelvis[:10])})
 
 
 def test_no_estimate_before_the_first_capture():
@@ -273,6 +369,47 @@ def test_odometry_lapses_after_the_timeout_and_holds_the_last_value():
          seconds=0.2, tracked=False)
     odometry.update()
     assert not odometry.is_valid and odometry.counts["untracked"] == 20
+
+
+def test_a_network_pause_is_a_loss_and_its_old_frames_do_not_move_the_estimate():
+    source, clock = FakeSource(), Clock()
+    odometry = MocapOdometry(MocapSettings(body_id=4, imu_offset=(0.0, 0.0, 0.0)), source=source, clock=clock,
+                             start=False)
+    q = np.array([1.0, 0, 0, 0])
+
+    def pose(t):  # 0.5 m/s forward
+        return np.array([0.5 * (t - 100.0), 0.0, 0.78])
+
+    def advance(seconds, delivered):
+        for _ in range(int(seconds * 500)):
+            clock.t += 0.002
+            odometry.add_imu(clock.t, -GRAVITY, np.zeros(3))
+            if round(clock.t * 500) % 4 == 0:
+                body = natnet.Body(4, pose(clock.t), q)
+                held.append(stamped(len(held), clock.t, latency=0.0, bodies=[body]))
+            if delivered:
+                source.frames.extend(held[advance.sent:])
+                advance.sent = len(held)
+                odometry.poll()
+
+    held, advance.sent = [], 0
+    advance(1.0, delivered=True)
+    odometry.update()
+    assert odometry.is_valid and odometry.lost_for < 0.01
+    advance(2.0, delivered=False)
+    odometry.update()
+    assert not odometry.is_valid and odometry.lost_for == pytest.approx(2.0, abs=0.01)
+    odometry.set_zero()  # the operator's reset during a loss takes the last pose, not a dead-reckoned one
+    before = odometry.world_position
+    advance(0.002, delivered=True)  # 2 s of frames at once
+    odometry.update()
+    assert odometry.is_valid and odometry.counts["too_late"] > 150 and odometry.longest_wait == pytest.approx(2.0, abs=0.01)
+    np.testing.assert_allclose(odometry.world_position, pose(clock.t), atol=0.005)
+    assert odometry.world_position[0] - before[0] == pytest.approx(1.0, abs=0.02)
+    advance(0.1, delivered=True)
+    odometry.update()
+    np.testing.assert_allclose(odometry.lin_vel, [0.5, 0, 0], atol=0.03)
+    assert any("waited up to" in p for p in odometry.problems())
 
 
 def test_odometry_names_a_missing_rigid_body_and_counts_skipped_frames():

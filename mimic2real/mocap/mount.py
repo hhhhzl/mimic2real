@@ -7,17 +7,24 @@ happened to hang at. The pelvis orientation the policy's goal reads is then wron
 turn, and so is the direction of every position error it sees.
 
 The pelvis IMU measures the same tilt in the pelvis's own axes. Gravity seen in the two
-frames differs by exactly the turn between them, so a run in which the pelvis tilted in
-more than one direction fixes all three angles, the heading included: tilting forward shows
-up in the rigid body's axes as partly sideways when the body is turned about the vertical.
+frames differs by exactly the turn between them, so a run in which the pelvis tilted fixes
+all three angles, the heading included: tilting forward shows up in the rigid body's axes as
+partly sideways when the body is turned about the vertical.
 
     g_imu = R_imu^T down,   g_capture = R_capture^T down,   g_capture = correction^T g_imu
 
 and the pelvis orientation is ``R_capture * correction``. ``correction`` goes on the right
 of the mount rotation the run was started with (``PelvisSettings.mount_rotation``).
+
+``mount_report`` measures it from the tick records of runs; ``tools/run_robot.py`` calls it on
+its own record when it ends. Before a run the robot holds one pose, and only its tilt can be
+compared (``tilt_difference_deg``): it was 4-9 deg off before every run with a rigid body made
+while the robot hung.
 """
 
 import numpy as np
+
+from mimic2real.mocap.rotations import multiply, normalize
 
 DOWN = np.array([0.0, 0.0, -1.0])
 
@@ -64,8 +71,10 @@ def correction_from_gravity(capture_quat_wxyz, imu_quat_wxyz):
     Returns ``(correction wxyz, report)``; the pelvis orientation is ``capture * correction``.
 
     ``report['tilt_spread_deg']`` is the spread of the pelvis's tilt along its two horizontal
-    axes; the heading part of the correction is only as good as the smaller of the two is
-    large (a robot that only stood still fixes the tilt of the mount, not its heading).
+    axes; the heading part of the correction is only as good as the larger of the two (a robot
+    that only stood still fixes the tilt of the mount, not its heading). On the first robot
+    session, 21 runs of one mount gave its heading within 3 deg of each other from a spread of
+    2.8 deg up, and within 5 deg from 1.5 deg.
     """
     g_capture = np.swapaxes(_matrices(capture_quat_wxyz), -1, -2) @ DOWN
     g_imu = np.swapaxes(_matrices(imu_quat_wxyz), -1, -2) @ DOWN
@@ -87,12 +96,71 @@ def correction_from_gravity(capture_quat_wxyz, imu_quat_wxyz):
     }
 
 
-def correction_from_record(record, max_capture_age=0.06):
-    """``correction_from_gravity`` over a tick record's ticks with a new tracked pose."""
-    fresh = (np.asarray(record["odom_source"]) == 6) & (np.asarray(record["mocap_age_ns"]) < max_capture_age * 1e9)
-    if fresh.sum() < 50:
+def tilt_difference_deg(capture_quat_wxyz, imu_quat_wxyz):
+    """The angle between gravity in the captured pelvis's axes and in the IMU's, both averaged
+    over the samples [n, 4]. Zero for a right calibration in any pose. The mount's tilt shows in
+    full, its turn about the vertical only as far as the pelvis is tilted."""
+    g_capture = (np.swapaxes(_matrices(capture_quat_wxyz), -1, -2) @ DOWN).mean(axis=0)
+    g_imu = (np.swapaxes(_matrices(imu_quat_wxyz), -1, -2) @ DOWN).mean(axis=0)
+    return float(np.degrees(np.arctan2(np.linalg.norm(np.cross(g_capture, g_imu)), g_capture @ g_imu)))
+
+
+ODOM_TRACKED = 6  # the tick record's odom_source: a tracked pose within the timeout
+FRESH = 0.06  # s: a capture at most this old counts as new
+FEWEST_TICKS = 50
+SMALLEST_SPREAD_DEG = 1.5  # of the pelvis's tilt along its livelier axis, for the heading to be measured
+LARGEST_TURN_DEG = 5.0  # one run measures the turn to about this; more is a wrong calibration
+
+
+def fresh_ticks(record):
+    """(captured, IMU) pelvis orientations of a tick record's ticks with a new tracked pose."""
+    fresh = (np.asarray(record["odom_source"]) == ODOM_TRACKED) & (np.asarray(record["mocap_age_ns"]) < FRESH * 1e9)
+    if fresh.sum() < FEWEST_TICKS:
         raise ValueError(f"only {int(fresh.sum())} ticks with a new motion-capture pose")
-    return correction_from_gravity(record["mocap_quat_wxyz"][fresh], record["imu_quat_wxyz"][fresh])
+    return np.asarray(record["mocap_quat_wxyz"])[fresh], np.asarray(record["imu_quat_wxyz"])[fresh]
+
+
+def correction_from_record(record):
+    """``correction_from_gravity`` over a tick record's ticks with a new tracked pose."""
+    return correction_from_gravity(*fresh_ticks(record))
+
+
+def mount_report(records):
+    """How the rigid body is turned on the pelvis, over the ticks of ``records`` (name -> tick
+    record, all started with the same mount rotation), and what to pass to run_robot.py."""
+    captures, imus, started_with, each = [], [], None, {}
+    for name, record in records.items():
+        used = record.manifest["mocap"]["settings"].get("mount_rotation", [1.0, 0.0, 0.0, 0.0])
+        if started_with is not None and not np.allclose(used, started_with, atol=1e-6):
+            raise ValueError(f"{name}: started with another --mocap-mount-rotation than the records before it")
+        started_with = used
+        try:
+            capture, imu = fresh_ticks(record)
+        except ValueError as exc:
+            raise ValueError(f"{name}: {exc}") from None
+        captures.append(capture)
+        imus.append(imu)
+        each[name] = correction_from_gravity(capture, imu)[1]
+    correction, report = correction_from_gravity(np.concatenate(captures), np.concatenate(imus))
+    rotation = normalize(multiply(np.asarray(started_with, np.float64), correction))
+    measured = max(report["tilt_spread_deg"]) >= SMALLEST_SPREAD_DEG
+    tilt = max(abs(report["pitch_deg"]), abs(report["roll_deg"]))
+    out = {
+        "rigid_body_turn_left_uncorrected": report,
+        "heading_measured": measured,
+        "within_limit": max(tilt, abs(report["yaw_deg"]) if measured else 0.0) <= LARGEST_TURN_DEG,
+        "runs_started_with_mount_rotation_wxyz": [round(float(v), 6) for v in started_with],
+        "mount_rotation_wxyz": [round(float(v), 6) for v in rotation],
+        "run_robot_argument": "--mocap-mount-rotation " + " ".join(f"{v:.5f}" for v in rotation),
+    }
+    if len(each) > 1:
+        out["each_record"] = each
+    if not measured:
+        out["warning"] = (
+            f"the pelvis tilted only by {max(report['tilt_spread_deg'])} deg in its livelier direction: the tilt of the "
+            "mount is measured, its heading is not. Use a run with steps or a duck, or tilt the hanging robot by hand."
+        )
+    return out
 
 
 G1_FOOT_BODIES = ("left_ankle_roll_link", "right_ankle_roll_link")

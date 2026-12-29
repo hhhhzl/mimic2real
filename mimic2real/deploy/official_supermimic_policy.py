@@ -6,13 +6,16 @@ This class feeds it from RoboJuDo's environment data:
 - the sensor row from ``base_quat`` (projected gravity), ``base_ang_vel`` (pelvis gyro),
   ``dof_pos`` / ``dof_vel`` (the pipeline reorders them to the policy's joints) and the last
   action;
-- the goal's robot pelvis pose from ``base_pos`` and, when the environment gives one,
-  ``odom_quat`` (the orientation in the same frame as ``base_pos``; motion capture gives
-  both), else ``base_quat``. In simulation both come from the simulator, on the robot from
-  motion capture: the real-robot config refuses to start without it.
+- the goal's robot pelvis pose (``CapturedPelvis``): the tilt from ``base_quat``, the heading
+  from ``odom_quat`` (the orientation in the same frame as ``base_pos``) and the position from
+  ``base_pos``. Without ``odom_quat`` the heading is ``base_quat``'s too. In simulation both
+  come from the simulator, on the robot from motion capture: the real-robot config refuses to
+  start without it. While ``odom_valid`` is False the position error goes to zero and the IMU
+  carries the heading on.
 
 The reference is placed on the robot at the first tick after a reset (heading and floor
-position; heights as recorded). The action goes out as ``a * action_scale``; the pipeline
+position; heights as recorded), and once more at the first captured pose if motion capture was
+lost at that moment. The action goes out as ``a * action_scale``; the pipeline
 adds the default pose, which is the policy's ``action_offset``.
 """
 
@@ -23,6 +26,7 @@ from robojudo.policy import Policy, policy_registry
 from robojudo.tools.tool_cfgs import DoFConfig
 
 from mimic2real.deploy.official_supermimic import (
+    CapturedPelvis,
     MotionGoal,
     PortableActor,
     ReferenceMotion,
@@ -69,6 +73,7 @@ class OfficialSuperMimicMotionPolicy(Policy):
         self.motion = ReferenceMotion(cfg_policy.motion_file, names)
         self.goal = MotionGoal(self.motion)
         self.history = SensorHistory()
+        self.pelvis = CapturedPelvis(cfg_policy.capture_release_s, cfg_policy.capture_resume_s, 1.0 / cfg_policy.freq)
         self.reset()
         logger.info(
             "Loaded the official SuperMimic actor from %s (%s, goal %s-D) with motion %s (%s frames)",
@@ -82,7 +87,9 @@ class OfficialSuperMimicMotionPolicy(Policy):
     def reset(self):
         self.last_action = np.zeros(self.num_actions, dtype=np.float32)
         self.history.reset()
+        self.pelvis.reset()
         self.goal.aligned = False
+        self._aligned_while_lost = False
         self.timestep = 0
         self._paused = False
         self._odometry_valid = None
@@ -90,6 +97,7 @@ class OfficialSuperMimicMotionPolicy(Policy):
     def reset_alignment(self, env_data=None):
         del env_data
         self.goal.aligned = False
+        self.pelvis.reset()
         self.history.reset()
 
     def get_init_dof_pos(self):
@@ -100,8 +108,9 @@ class OfficialSuperMimicMotionPolicy(Policy):
             return self.timestep % self.motion.length
         return min(self.timestep, self.motion.length - 1)
 
-    def pelvis_pose(self, env_data):
-        """The robot's pelvis position and wxyz orientation for the goal."""
+    def pelvis_pose(self, env_data, frame):
+        """The robot's pelvis position and wxyz orientation for the goal at reference ``frame``;
+        places the reference on the robot when that is due."""
         position = np.asarray(env_data.base_pos, dtype=np.float64)
         quat = env_data.get("odom_quat")
         if quat is None:
@@ -111,12 +120,19 @@ class OfficialSuperMimicMotionPolicy(Policy):
             quat = env_data.base_quat
         if position.shape != (3,) or not np.isfinite(position).all():
             raise ValueError("base_pos must be a finite 3-vector")
-        valid = env_data.get("odom_valid")
-        if valid is not None and bool(valid) != self._odometry_valid:
+        valid = bool(env_data.get("odom_valid", True))
+        if valid != self._odometry_valid:
             if not valid:
-                logger.warning("Odometry has no fresh pose: the goal uses the last one")
-            self._odometry_valid = bool(valid)
-        return position, _wxyz(quat, "the pelvis orientation")
+                logger.warning("Odometry has no fresh pose: tracking without position feedback")
+            elif self._odometry_valid is not None:
+                logger.info("Odometry is back")
+            self._odometry_valid = valid
+        quat = self.pelvis.orientation(_wxyz(env_data.base_quat, "base_quat"), _wxyz(quat, "odom_quat"), valid)
+        if not self.goal.aligned or (valid and self._aligned_while_lost):
+            self.goal.align(position, quat, frame)
+            self._aligned_while_lost = not valid
+        reference = self.goal.pelvis([frame])[0][0]
+        return self.pelvis.position(position, reference, valid), quat
 
     def get_observation(self, env_data, ctrl_data):
         del ctrl_data
@@ -130,9 +146,7 @@ class OfficialSuperMimicMotionPolicy(Policy):
             self.last_action,
         )
         history = self.history.push(row)
-        position, quat = self.pelvis_pose(env_data)
-        if not self.goal.aligned:
-            self.goal.align(position, quat, frame)
+        position, quat = self.pelvis_pose(env_data, frame)
         goal = self.goal(frame, position, quat)
         done = not self.cfg_policy.loop_motion and self.timestep >= self.motion.length
         observation = np.concatenate((history.reshape(-1), goal)).astype(np.float32)

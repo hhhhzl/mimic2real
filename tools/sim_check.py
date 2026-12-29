@@ -12,11 +12,17 @@ control are RoboJuDo's own, plus these disturbances (combined with "+"):
   gains        every joint's kp and kd scaled by U(0.85, 1.15)
   mass         torso +2 kg, pelvis centre of mass shifted 3 cm forward
   friction     floor and feet friction 0.25 (training: 0.3-1.2)
+  joint_friction  dry friction in the joints as the first robot session's records suggest: 2 N m in
+               the legs and the waist, 0.3 N m in the arms (the model has 0.1 everywhere)
   push         pelvis velocity kicks every 2-4 s: +-0.5 m/s horizontal, +-0.5 rad/s roll, pitch, yaw
-  mocap        the pelvis pose from a simulated Motive (100 Hz, 1 mm noise, 7 ms latency, the
-               rigid body 1 cm and 1 deg off its calibration, two 0.1-0.5 s occlusions per
-               30 s) through mimic2real's own estimator (IMU + motion capture), as on the robot
-  mocap_harsh  the same with 3 mm noise, 30 ms latency, 3 cm and 3 deg off, and a 1 s occlusion
+  mocap        the pelvis pose from a simulated Motive through mimic2real's own estimator (IMU +
+               motion capture), as on the robot. The stream is as measured on the first robot
+               session: 120 Hz, Motive's own latency 25-40 ms (median 27), 5 ms on the network
+               that no stamp shows, and every 5 s an 80 ms pause of the network. 1 mm noise, the
+               rigid body 1 cm and 1 deg off its calibration, two 0.1-0.5 s occlusions
+  mocap_harsh  the same with 3 mm noise, 20 ms more latency, 3 cm and 3 deg off, and the three long
+               losses of that session: an occlusion of 0.7 s and network pauses of 1.8 and 4.0 s
+  lost<S>      with mocap or mocap_harsh: one more occlusion, S seconds long
   turn<N>      with mocap or mocap_harsh: the rigid body's axes are also turned N degrees about
                the pelvis's vertical from the calibration (turn-46: a rigid body made while the
                robot hung 46 deg off the world's +x, as on the first robot session)
@@ -63,16 +69,24 @@ PRESETS = {
     "realistic": ("sensors", "latency", "gains", "mocap"),
     "harsh": ("sensors", "latency", "gains", "mass", "friction", "push", "mocap_harsh"),
 }
-PARTS = ("nominal", "sensors", "latency", "gains", "mass", "friction", "push", "mocap", "mocap_harsh")
+PARTS = ("nominal", "sensors", "latency", "gains", "mass", "friction", "joint_friction", "push", "mocap",
+         "mocap_harsh")
+JOINT_FRICTION = {"arms": 0.3, "legs and waist": 2.0}  # N m
 MOCAP = {
-    "mocap": dict(noise=0.001, latency=0.0067, offset_error=0.01, rotation_error_deg=1.0, occlusions=((2, 0.1, 0.5),)),
-    "mocap_harsh": dict(
-        noise=0.003, latency=0.030, offset_error=0.03, rotation_error_deg=3.0, occlusions=((2, 0.1, 0.5), (1, 1.0, 1.0))
-    ),
+    "mocap": dict(noise=0.001, more_latency=0.0, offset_error=0.01, rotation_error_deg=1.0,
+                  occlusions=((2, 0.1, 0.5),), pauses=()),
+    "mocap_harsh": dict(noise=0.003, more_latency=0.020, offset_error=0.03, rotation_error_deg=3.0,
+                        occlusions=((2, 0.1, 0.5), (1, 0.7, 0.7)), pauses=(1.8, 4.0)),
 }
+# The stream on the first robot session (23 runs, through a relay over WiFi).
+MOCAP_RATE = 120.0
+LATENCY = ((0.0, 0.25, 0.5, 0.75, 1.0), (0.0248, 0.0250, 0.0266, 0.0330, 0.0400))  # Motive's own: quantiles, s
+TRANSIT = 0.005  # s on the network, shown in no stamp
+SHORT_PAUSE = (5.0, 0.08)  # s between the network's short pauses, and how long each is
+MOTIVE_CLOCK_AHEAD = 4321.0  # s, Motive's clock and the robot's have unrelated origins
 RIGID_BODY_OFFSET = np.array([0.0, 0.0, 0.10])  # the simulated rigid body's origin in the pelvis frame (m)
-MOCAP_RATE = 100.0
 TURN = re.compile(r"turn-?\d+(\.\d+)?")
+LOST = re.compile(r"lost\d+(\.\d+)?")
 BODY_ID = 1
 
 
@@ -81,11 +95,16 @@ def turn_of(parts):
     return sum(float(p[4:]) for p in parts if TURN.fullmatch(p))
 
 
+def lost_in(parts):
+    """Lengths (s) of the ``lost<S>`` parts."""
+    return sorted(float(p[4:]) for p in parts if LOST.fullmatch(p))
+
+
 def parts_of(condition):
     parts = []
     for name in condition.split("+"):
         parts.extend(PRESETS.get(name, (name,)))
-    unknown = [p for p in parts if p not in PARTS and not TURN.fullmatch(p)]
+    unknown = [p for p in parts if p not in PARTS and not TURN.fullmatch(p) and not LOST.fullmatch(p)]
     if unknown:
         raise ValueError(f"unknown condition parts {unknown}; known: {PARTS} and presets {tuple(PRESETS)}")
     return {p for p in parts if p != "nominal"}
@@ -126,15 +145,19 @@ def _small_rotation(rng, std_rad):
 
 
 class SimulatedMotive:
-    """Frames of a rigid body on the pelvis, as Motive would stream them (a mocap source)."""
+    """Frames of a rigid body on the pelvis, as Motive would stream them (a mocap source).
 
-    def __init__(self, rng, *, noise, latency, offset_error, rotation_error_deg, occlusions, duration, turn_deg=0.0):
+    An occlusion sends frames with the rigid body untracked; a pause of the network holds the
+    frames back and delivers them together at its end."""
+
+    def __init__(self, rng, *, noise, more_latency, offset_error, rotation_error_deg, occlusions, pauses, duration,
+                 turn_deg=0.0):
         from mimic2real.mocap import natnet
 
         self.natnet = natnet
         self.rng = rng
         self.noise = noise
-        self.latency = latency
+        self.more_latency = more_latency
         # The rigid body's true placement differs from the calibration the estimator is given.
         direction = rng.normal(size=3)
         self.true_offset = RIGID_BODY_OFFSET + offset_error * direction / np.linalg.norm(direction)
@@ -150,6 +173,13 @@ class SimulatedMotive:
                 length = rng.uniform(shortest, longest)
                 start = rng.uniform(1.0, max(1.0, duration - length))
                 self.occlusions.append((start, start + length))
+        every, short = SHORT_PAUSE
+        first = rng.uniform(0.0, every)
+        self.pauses = [(t, t + short) for t in np.arange(first, duration, every)]
+        for length in pauses:
+            start = rng.uniform(1.0, max(1.0, duration - length))
+            self.pauses.append((start, start + length))
+        self.last_arrival = -np.inf
         self.queue = deque()
         self.number = 0
         self.next_capture = None
@@ -171,8 +201,17 @@ class SimulatedMotive:
             position = pelvis_pos + quat_apply(pelvis_quat, self.true_offset) + self.rng.normal(0, self.noise, 3)
             quaternion = quat_multiply(pelvis_quat, self.true_rotation)
             body = self.natnet.Body(BODY_ID, position, quaternion, tracked=tracked)
-            frame = self.natnet.Frame(number=self.number, bodies=[body], latency=self.latency)
-            self.queue.append((self.next_capture + self.latency, frame))
+            latency = float(np.interp(self.rng.uniform(), *LATENCY)) + self.more_latency
+            transmit = self.next_capture + latency
+            arrival = transmit + TRANSIT
+            for a, b in self.pauses:
+                if a <= arrival < b:
+                    arrival = b
+            arrival = self.last_arrival = max(arrival, self.last_arrival)
+            frame = self.natnet.Frame(
+                number=self.number, bodies=[body], latency=latency, exposure=self.next_capture + MOTIVE_CLOCK_AHEAD,
+                transmit=transmit + MOTIVE_CLOCK_AHEAD, received=arrival)
+            self.queue.append((arrival, frame))
             self.next_capture += 1.0 / MOCAP_RATE
 
     def poll(self, now):
@@ -181,8 +220,13 @@ class SimulatedMotive:
             frames.append(self.queue.popleft()[1])
         return frames
 
-    def occluded_fraction(self, duration):
-        return sum(min(b, duration) - min(a, duration) for a, b in self.occlusions) / max(duration, 1e-9)
+    def lost_fraction(self, duration):
+        """The share of ``duration`` in which no new pose could arrive."""
+        t = np.arange(0.0, duration, 0.01)
+        lost = np.zeros(len(t), dtype=bool)
+        for a, b in (*self.occlusions, *self.pauses):
+            lost |= (t >= a) & (t < b)
+        return float(lost.mean()) if len(t) else 0.0
 
 
 class Disturbances:
@@ -223,6 +267,11 @@ class Disturbances:
             for i in range(self.model.ngeom):
                 if i in floor or self.model.geom_bodyid[i] in feet:
                     self.model.geom_friction[i, 0] = 0.25
+        if "joint_friction" in parts:
+            for name in env.joint_names:
+                arm = any(part in name for part in ("shoulder", "elbow", "wrist"))
+                dof = int(self.model.joint(name).dofadr[0])
+                self.model.dof_frictionloss[dof] = JOINT_FRICTION["arms" if arm else "legs and waist"]
         self.push_times = []
         if "push" in parts:
             t = rng.uniform(2.0, 4.0)
@@ -240,7 +289,9 @@ class Disturbances:
         mocap = [p for p in ("mocap_harsh", "mocap") if p in parts]
         self.motive = self.odometry = None
         if mocap and uses_pelvis_position:
-            self._start_mocap(dict(MOCAP[mocap[0]], turn_deg=turn_of(parts)), duration)
+            spec = dict(MOCAP[mocap[0]], turn_deg=turn_of(parts))
+            spec["occlusions"] += tuple((1, seconds, seconds) for seconds in lost_in(parts))
+            self._start_mocap(spec, duration)
         env.step = self.step
         env.get_data = self.get_data
 
@@ -427,7 +478,7 @@ def run_episode(config, motion, condition, seed, *, policy_dir=None, checkpoint=
     if disturbances.odometry is not None:
         mocap = {
             "valid_tick_fraction": round(disturbances.valid_ticks / max(disturbances.ticks, 1), 3),
-            "occluded_fraction": round(disturbances.motive.occluded_fraction(len(heights) / 50.0), 3),
+            "lost_fraction": round(disturbances.motive.lost_fraction(len(heights) / 50.0), 3),
             "frames": disturbances.odometry.counts["frames"],
         }
     report = {

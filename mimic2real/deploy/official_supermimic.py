@@ -20,6 +20,8 @@ action_offset``, and ``a`` is the next observation's last action.
 Positions in the goal are metric and not normalized, so the robot's pelvis position
 matters at the centimetre level: on the robot it comes from motion capture. The reference
 is moved once, at the start, onto the robot's heading and floor position (height kept).
+``CapturedPelvis`` puts the pelvis pose together: the tilt from the IMU, the heading and the
+position from motion capture, and what to take for them while motion capture is lost.
 
 The control loop runs the network through ONNX Runtime as one call. Run op by op with
 torch, each of its ~35 operations gives up Python's GIL and waits to take it back, and in
@@ -217,6 +219,53 @@ class MotionGoal:
         return np.concatenate((content.reshape(-1), relative_pos.reshape(-1), relative_ori.reshape(-1))).astype(
             np.float32
         )
+
+
+class CapturedPelvis:
+    """The robot's pelvis pose for the goal, from the IMU and motion capture.
+
+    Tilt: the IMU's, always. It measures gravity in the pelvis's own axes, so it needs no
+    calibration and has no latency; motion capture gives the tilt of the rigid body.
+
+    Heading: motion capture's, kept as the turn from the IMU's heading to it. While capture is
+    lost the turn stays and the IMU's gyro carries the heading on.
+
+    Position: motion capture's. While it is lost the robot's position is not known, and the last
+    one is worse than none: the reference moves on, the error to a position that no longer
+    changes grows, and the policy runs after it and falls. So the last error to the reference is
+    let go to zero over ``release`` seconds, after which the goal is that of a robot on its
+    reference: the policy tracks the motion without position feedback. When capture is back, the
+    error it measures comes in over ``resume`` seconds.
+    """
+
+    def __init__(self, release=0.2, resume=0.5, dt=0.02):
+        self.release, self.resume, self.dt = float(release), float(resume), float(dt)
+        self.reset()
+
+    def reset(self):
+        self.turn = None  # heading from the IMU's frame to motion capture's, wxyz
+        self.error = np.zeros(3)  # reference minus robot at the last captured position
+        self.weight = 1.0  # of that error in the goal
+
+    def orientation(self, imu_quat_wxyz, captured_quat_wxyz, valid):
+        if valid or self.turn is None:
+            # the rotation about the vertical closest to captured * imu^-1
+            w, _, _, z = quat_multiply(captured_quat_wxyz, quat_conjugate(imu_quat_wxyz))
+            norm = math.hypot(w, z)
+            if norm > 1e-6:
+                self.turn = np.array([w / norm, 0.0, 0.0, z / norm])
+            elif self.turn is None:
+                self.turn = np.array([1.0, 0.0, 0.0, 0.0])
+        return quat_multiply(self.turn, imu_quat_wxyz)
+
+    def position(self, captured_pos, reference_pos, valid):
+        """The position to take for the robot's, given the reference's at the same tick."""
+        if valid:
+            self.error = reference_pos - np.asarray(captured_pos, dtype=np.float64)
+            self.weight = min(1.0, self.weight + self.dt / max(self.resume, self.dt))
+        else:
+            self.weight = max(0.0, self.weight - self.dt / max(self.release, self.dt))
+        return reference_pos - self.weight * self.error
 
 
 # -- the network ---------------------------------------------------------------------------

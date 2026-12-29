@@ -1,0 +1,70 @@
+"""tools/run_robot.py's checks of the motion-capture rigid body before and after a run."""
+
+import json
+import sys
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+pytest.importorskip("robojudo")
+
+from mimic2real.mocap.rotations import from_rotation_vector, multiply  # noqa: E402
+from mimic2real.upstream import WORKSPACE  # noqa: E402
+
+sys.path.insert(0, str(WORKSPACE / "tools"))
+import run_robot  # noqa: E402
+
+
+class FakeOdometry:
+    def __init__(self, quaternion, valid=True):
+        self.world_quaternion, self.is_valid = quaternion, valid
+
+    def update(self):
+        pass
+
+
+def env(tilt_deg, valid=True):
+    imu = multiply(from_rotation_vector([0, 0, 2.0]), from_rotation_vector([0.02, -0.05, 0]))  # its own heading
+    pelvis = from_rotation_vector([0.02, -0.05, 0])
+    captured = multiply(pelvis, from_rotation_vector([np.radians(tilt_deg), 0, 0]))
+    return SimpleNamespace(mocap_odometry=FakeOdometry(captured, valid),
+                           low_state=SimpleNamespace(imu_state=SimpleNamespace(quaternion=list(imu))))
+
+
+def test_a_tilted_rigid_body_keeps_a_policy_that_reads_it_from_starting():
+    assert run_robot.rigid_body_tilt_off(env(4.5), seconds=0.05) == pytest.approx(4.5, abs=0.05)
+    run_robot.check_rigid_body_tilt(env(1.0), needs_pose=True)
+    with pytest.raises(SystemExit, match="tilted 4.5 deg"):
+        run_robot.check_rigid_body_tilt(env(4.5), needs_pose=True)
+    run_robot.check_rigid_body_tilt(env(4.5), needs_pose=False)  # a warning only
+    with pytest.raises(SystemExit, match="no tracked pose"):
+        run_robot.check_rigid_body_tilt(env(0.0, valid=False), needs_pose=True)
+    run_robot.check_rigid_body_tilt(SimpleNamespace(), needs_pose=True)  # an environment without motion capture
+
+
+def test_the_run_ends_with_the_rigid_bodys_turn(tmp_path, monkeypatch):
+    pelvis = [from_rotation_vector([0, 0.12 * np.sin(k / 9), 0]) for k in range(300)]
+    turn = from_rotation_vector([0, 0, np.radians(-46.0)])
+
+    class Record(dict):
+        manifest = {"mocap": {"settings": {}}}
+
+    record = Record(odom_source=np.full(300, 6), mocap_age_ns=np.full(300, 40e6), imu_quat_wxyz=np.array(pelvis),
+                    mocap_quat_wxyz=np.array([multiply(q, turn) for q in pelvis]))
+    monkeypatch.setattr(run_robot, "load_record", lambda folder: record)
+    errors = []
+    monkeypatch.setattr(run_robot.logger, "error", errors.append)
+    report = run_robot.report_mount(tmp_path)
+    assert json.loads((tmp_path / "mount.json").read_text()) == report and not report["within_limit"]
+    assert "46.0 deg" in errors[0] and "--mocap-mount-rotation" in errors[0]
+    monkeypatch.setattr(run_robot, "load_record", lambda folder: Record())
+    assert run_robot.report_mount(tmp_path) is None  # never raises
+
+
+def test_the_loss_limit_is_optional_and_in_seconds(monkeypatch):
+    def limit(*extra):
+        monkeypatch.setattr(sys, "argv", ["run_robot.py", "-c", "x", "--mocap-body", "1", "--mocap-relayed", *extra])
+        return run_robot.mocap_settings(run_robot.parse_args()).stop_on_loss
+
+    assert limit() is None and limit("--mocap-stop-on-loss") == 0.2 and limit("--mocap-stop-on-loss", "5") == 5.0

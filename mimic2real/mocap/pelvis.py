@@ -55,6 +55,7 @@ class PelvisSettings:
     acceleration_noise: float = 0.8  # m/s^2 per sqrt(Hz): without it
     velocity_std: float = 1.0  # m/s, before the second measurement
     imu_history: int = 250  # IMU samples kept (1 s at the low-state reader's 250 Hz)
+    restart_gap: float = 0.5  # s between captures after which the filter starts again from the new one
 
 
 @dataclass(frozen=True)
@@ -139,7 +140,7 @@ class PelvisEstimator:
         s = self.settings
         position, quaternion = self.mount(position, quaternion)
         with self._lock:
-            if self.filter is None:
+            if self.filter is None or captured - self.filter.time > s.restart_gap:
                 self.filter = PointFilter.start(
                     position, captured, position_std=s.position_std, velocity_std=s.velocity_std
                 )

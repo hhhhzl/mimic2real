@@ -152,9 +152,21 @@ to check (wrong ID, body never tracked, no packets). If the Mac cannot reach Mot
 
 - At start the program waits up to 5 s for a tracked pose of the rigid body, and stops with what
   to check if none comes.
-- If no tracked pose arrives for 0.1 s during the run, the base position and velocity keep their
-  last values and the log says so. Shorter gaps are bridged with the IMU. `--mocap-stop-on-loss`
-  damps the robot instead, for policies that use the position.
+- Before the start it compares the rigid body's tilt with the IMU's for half a second. Above 2° the
+  rigid body was not made on an upright robot: a policy that reads the captured pose does not start,
+  the others start with a warning.
+- The estimate is carried on with the IMU between captures. Once the newest tracked pose is 0.2 s
+  old it counts as lost: the base position and velocity keep their last values and the log says so.
+  A policy that reads the pose then tracks on without position feedback
+  ([below](#policies-that-read-the-pelvis-position)). `--mocap-stop-on-loss [SECONDS]` damps the
+  robot instead, once the newest pose is that old (0.2 s without a number).
+- The age counts from the camera's exposure, by Motive's own stamps, not from the arrival. When the
+  network pauses, its frames arrive together afterwards, all of them old: those over 0.5 s old are
+  left out. The manifest counts them (`delayed`, `too_late`, `longest_network_wait_ms`), and the
+  problems listed at the end tell a network pause from markers nobody saw.
+- At the end it measures the rigid body's whole turn on the pelvis from the run's own record, prints
+  it and writes `mount.json` into the record folder. Above 5° it is an error, with the
+  `--mocap-mount-rotation` to pass next time.
 - `--mocap-mount X Y Z` is the pelvis origin from the rigid body's pivot, along the pelvis's own
   axes (forward, left, up). With the default 0 the rigid body's origin (the markers' centre in
   Motive's default) stands in for the pelvis: paths and drift from the start are right, the height
@@ -162,9 +174,10 @@ to check (wrong ID, body never tracked, no packets). If the Mac cannot reach Mot
   absolute pelvis height matters (`tools/mocap_mount_height.py` gives Z from a standing run).
 - `--mocap-mount-rotation W X Y Z` is the pelvis's axes in the rigid body's. The default takes the
   rigid body's axes for the pelvis's, which holds only if step 2 above was done exactly. **Measure
-  it before running a policy that reads the pelvis pose:** `tools/mocap_mount_rotation.py <record>`
-  compares the tilt the IMU measured with the tilt of the captured pose over a run and prints the
-  argument. The run must tilt the pelvis in more than one direction: a motion with steps, or the
+  it before running a policy that reads the pelvis pose:** every run with motion capture compares the
+  tilt the IMU measured with the tilt of the captured pose and prints the argument at its end
+  (`mount.json`; `tools/mocap_mount_rotation.py <records>` does the same for one or several records).
+  The run must tilt the pelvis in more than one direction: a motion with steps, or the
   hanging robot tilted by hand (the program records in every mode). On the first robot session the
   rigid body, made while the robot hung, was 46° off about the vertical; the two policies with
   position feedback then saw every position error turned by 46° and walked away from the reference
@@ -178,8 +191,9 @@ to check (wrong ID, body never tracked, no packets). If the Mac cannot reach Mot
 | `base_lin_vel` | the pelvis linear velocity in pelvis axes |
 | record `mocap_pos`, `mocap_quat_wxyz` | the pelvis in Motive's frame (after the mount) |
 | record `mocap_time_mono_ns`, `mocap_age_ns`, `mocap_frame` | when the estimate holds, how old its newest capture was, Motive's frame number |
-| record `odom_source` | 6: a tracked pose within 0.1 s; 7: none, value held |
-| manifest `mocap` | the settings, frame and skipped-frame counts, Motive's latency, the other rigid bodies seen and their frame counts, what to check |
+| record `odom_source` | 6: a tracked pose captured within 0.2 s; 7: none, value held |
+| `mount.json` in the record folder | the rigid body's turn on the pelvis, measured from this run |
+| manifest `mocap` | the settings, frame, skipped-frame and delayed-frame counts, Motive's latency, the longest wait in the network, the other rigid bodies seen and their frame counts, what to check |
 | `natnet.raw` in the record folder | every NatNet packet as received, so every rigid body (the balls too) and the loose markers at Motive's full rate; `mimic2real.mocap.natnet.raw_log_bodies(path)` splits it into per-body arrays (receive time on the tick record's monotonic clock, Motive's frame number, position, quaternion, tracked) |
 
 In a simulated walk with 1 mm capture noise at 100 Hz and 6.7 ms latency, the estimate is off by
@@ -215,29 +229,35 @@ that the joint order, default pose and action scales match the configured G1 gai
 has the robot's heading and floor position. Heights stay as recorded, so `base_pos` must be the
 pelvis height above the floor: measure the rigid body's offset from the pelvis and pass it as
 `--mocap-mount` (with the default 0, the goal sees the markers' height as the pelvis height). The
-orientation in the goal is the motion-capture orientation (`odom_quat`), the tilt in the sensor rows
-is the IMU's.
+goal takes the pelvis's position and heading from motion capture and its tilt from the IMU, so a
+rigid body a few degrees off does not tilt the goal.
 
 ```bash
 .venv-deploy/bin/python tools/run_robot.py -c g1_official_supermimic_motion_real --net-if en7 \
   --policy-dir policies/official_supermimic --motion data/motions/<clip>.npz \
-  --mocap-body <ID> --mocap-server <Motive's address> --mocap-mount <X Y Z> --mocap-stop-on-loss
+  --mocap-body <ID> --mocap-server <Motive's address> --mocap-mount <X Y Z> \
+  --mocap-mount-rotation <W X Y Z>
 ```
 
-- `run_robot.py` refuses `g1_official_supermimic_motion_real` without `--mocap-body`, and the policy
-  stops if a tick arrives without the motion-capture pose.
-- Without a fresh pose for 0.1 s the estimate holds its last value, and the goal would steer the
-  robot towards a stale position. `--mocap-stop-on-loss` damps the robot instead.
-- `g1_official_supermimic_motion` is the same policy in RoboJuDo's MuJoCo simulation, where the pose
+- `run_robot.py` refuses `g1_official_supermimic_motion_real` without `--mocap-body`, and with a rigid
+  body tilted more than 2° on the pelvis.
+- Without a tracked pose for 0.2 s the policy tracks on without position feedback: the position error
+  in the goal goes to zero within 0.2 s, and the gyro carries the heading. Once capture is back, the
+  measured error comes in again over 0.5 s (`capture_release_s`, `capture_resume_s` of the policy
+  config). The robot drifts meanwhile, as a policy without position feedback does.
+  `--mocap-stop-on-loss SECONDS` damps it after a loss that long.
+@@SIM@@- `g1_official_supermimic_motion` is the same policy in RoboJuDo's MuJoCo simulation, where the pose
   is the simulator's.
 
 ## Simulation check
 
 `tools/sim_check.py` plays reference clips with one or more policy configs in RoboJuDo's MuJoCo
 simulation, headless, under named disturbances: sensor noise and bias, 15 ms latency, gain errors,
-extra mass, low friction, pushes, and the pelvis pose from a simulated Motive (noise, latency, a
-rigid body off its calibration, occlusions, and with `turn<N>` its axes turned N degrees about the
-vertical) through this repository's own estimator, as on the robot. Each episode reports a fall
+extra mass, low floor friction, dry friction in the joints, pushes, and the pelvis pose from a
+simulated Motive through this repository's own estimator, as on the robot. The simulated stream has
+the rate, latency and network pauses measured on the robot, noise, a rigid body off its calibration
+and occlusions; `lost<S>` adds an occlusion of S seconds and `turn<N>` turns the rigid body's axes N
+degrees about the vertical. Each episode reports a fall
 (the training failure test), the joint tracking error and the pelvis drift from the reference.
 `--help` lists the conditions.
 
