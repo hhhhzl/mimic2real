@@ -334,7 +334,7 @@ class Disturbances:
             t = -0.3 + k * 0.01
             self.time = t
             self.motive.capture(t, pos, quat)
-            self.odometry.add_imu(t, acc, gyro)
+            self.odometry.add_imu(t, acc, gyro, quat)
             self.odometry.poll()
         self.time = 0.0
         self.odometry.poll()
@@ -371,8 +371,8 @@ class Disturbances:
             env.update(simple=True)
             if self.odometry is not None:
                 acc, gyro = self._imu()
-                self.odometry.add_imu(self.time, acc, gyro)
                 pos, quat = self._pelvis()
+                self.odometry.add_imu(self.time, acc, gyro, quat)
                 self.motive.capture(self.time, pos, quat)
                 self.odometry.poll()
         self.previous_target = target

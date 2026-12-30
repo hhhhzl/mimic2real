@@ -371,6 +371,60 @@ def test_odometry_lapses_after_the_timeout_and_holds_the_last_value():
     assert not odometry.is_valid and odometry.counts["untracked"] == 20
 
 
+def test_a_rigid_body_fitted_the_wrong_way_round_is_left_out():
+    """Motive may turn a nearly symmetric rigid body over in one frame, "tracked" still set; the
+    pelvis offset then points the wrong way and the pelvis seems 0.15 m lower."""
+    upright = yaw_quaternion(0.3)
+
+    def odometry_and_feed(**limits):
+        source, clock = FakeSource(), Clock()
+        settings = MocapSettings(body_id=4, mount_offset=(0.0, 0.0, 0.073), imu_offset=(0.0, 0.0, 0.0), **limits)
+        odometry = MocapOdometry(settings, source=source, clock=clock, start=False)
+
+        def run(captured, seconds, imu=upright):
+            for step in range(int(seconds * 500)):
+                clock.t += 0.002
+                odometry.add_imu(clock.t, rotate(conjugate(imu), -GRAVITY), np.zeros(3), imu)
+                if step % 5 == 0:
+                    run.frame += 1
+                    body = natnet.Body(4, np.array([0.0, 0.0, 0.70]), captured, tracked=True)
+                    source.frames.append(natnet.Frame(run.frame, [body]))
+                    odometry.poll()
+            odometry.update()
+
+        run.frame = 0
+        return odometry, run
+
+    right = yaw_quaternion(1.0)  # the IMU's heading is its own: only its changes count
+    over = multiply(right, from_rotation_vector(np.array([np.radians(177.5), 0.0, 0.0])))
+    turned = yaw_quaternion(1.0 + np.pi / 2)
+
+    odometry, run = odometry_and_feed()
+    run(right, 0.5)
+    assert odometry.is_valid and odometry.world_position[2] == pytest.approx(0.773, abs=1e-3)
+    assert odometry.problems() == []
+    for wrong in (over, turned):
+        before = odometry.counts["against_imu"]
+        run(wrong, 0.1)
+        assert odometry.world_position[2] == pytest.approx(0.773, abs=2e-3)  # carried on, not dropped
+        run(wrong, 0.4)
+        assert not odometry.is_valid  # a loss, as if the markers were hidden
+        assert odometry.counts["against_imu"] == before + 50 and odometry.counts["untracked"] == 0
+        run(right, 0.1)
+        assert odometry.is_valid and odometry.world_position[2] == pytest.approx(0.773, abs=2e-3)
+    assert any("wrong way round" in line for line in odometry.problems())
+    assert odometry.largest_disagreement["tilt"] == pytest.approx(177.5, abs=0.1)
+    # a real tilt, which the IMU sees as well, is no disagreement
+    lean = from_rotation_vector(np.array([0.0, np.radians(40.0), 0.0]))
+    run(multiply(right, lean), 0.3, imu=multiply(upright, lean))
+    assert odometry.is_valid and odometry.counts["against_imu"] == 100
+
+    unchecked, run = odometry_and_feed(imu_tilt_limit=None, imu_heading_limit=None)
+    run(right, 0.5)
+    run(over, 0.5)
+    assert unchecked.is_valid and unchecked.world_position[2] < 0.65
+
+
 def test_a_network_pause_is_a_loss_and_its_old_frames_do_not_move_the_estimate():
     source, clock = FakeSource(), Clock()
     odometry = MocapOdometry(MocapSettings(body_id=4, imu_offset=(0.0, 0.0, 0.0)), source=source, clock=clock,

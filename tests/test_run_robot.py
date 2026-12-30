@@ -70,6 +70,16 @@ def test_the_loss_limit_is_optional_and_in_seconds(monkeypatch):
     assert limit() is None and limit("--mocap-stop-on-loss") == 0.2 and limit("--mocap-stop-on-loss", "5") == 5.0
 
 
+def test_the_check_against_the_imu_is_on_unless_turned_off(monkeypatch):
+    def limits(*extra):
+        monkeypatch.setattr(sys, "argv", ["run_robot.py", "-c", "x", "--mocap-body", "1", "--mocap-relayed", *extra])
+        settings = run_robot.mocap_settings(run_robot.parse_args())
+        return settings.imu_tilt_limit, settings.imu_heading_limit
+
+    assert limits() == (15.0, 20.0) and limits("--mocap-imu-limit", "10") == (10.0, 20.0)
+    assert limits("--mocap-imu-limit", "0") == (None, None)
+
+
 def test_another_checkpoint_and_rule_for_the_joint_targets(tmp_path, monkeypatch):
     pytest.importorskip("onnxruntime")
     import mimic2real.deploy.g1_supermimic_cfg  # noqa: F401

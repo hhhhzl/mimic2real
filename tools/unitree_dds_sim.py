@@ -26,7 +26,9 @@ Each event is <seconds>:<action>. Actions: a remote button or a combination join
 with + (R1 L1 start select R2 L2 F1 F2 A B X Y up right down left), held for 0.2 s;
 band_off / band_on; freeze_state, which stops publishing LowState for
 --freeze-seconds to exercise the controller's stale-state watchdog; mocap_off / mocap_on,
-which mark the rigid body untracked (markers hidden) and tracked again; move, which starts
+which mark the rigid body untracked (markers hidden) and tracked again; mocap_over, which turns it
+upside down with "tracked" still set, as Motive does with markers that lie nearly symmetric, until
+mocap_on; move, which starts
 the next path of --natnet-paths (until then that body rests at the path's first point).
 
 With --stdin-events, actions are also read from standard input, one per line, and
@@ -70,7 +72,7 @@ DEFAULT_Q = np.array([-0.312, 0, 0, 0.669, -0.363, 0] * 2 + [0, 0, 0]
 
 def check_action(action: str) -> str:
     action = action.strip().lower()
-    if action not in ("band_off", "band_on", "freeze_state", "mocap_off", "mocap_on", "move", "quit"):
+    if action not in ("band_off", "band_on", "freeze_state", "mocap_off", "mocap_on", "mocap_over", "move", "quit"):
         unknown = [b for b in action.split("+") if b not in BUTTON_BIT]
         if unknown:
             raise ValueError(f"unknown remote button(s) {unknown} in {action!r}")
@@ -185,6 +187,7 @@ class MotiveStandIn:
         self.noise, self.latency, self.drop = args.natnet_noise, args.natnet_latency, args.natnet_drop
         self.rng = np.random.default_rng(args.natnet_seed)
         self.tracked = True
+        self.over = False  # fitted upside down
         self.paths = None
         if args.natnet_paths is not None:
             with np.load(args.natnet_paths, allow_pickle=False) as source:
@@ -236,7 +239,7 @@ class MotiveStandIn:
                 self.stats["dropped"] += 1
             else:
                 self.stats["untracked"] += not self.tracked
-                body = self.natnet.Body(self.body_id, body_position, np.asarray(quaternion, float),
+                body = self.natnet.Body(self.body_id, body_position, np.array([-x, w, z, -y] if self.over else quaternion, float),
                                         tracked=self.tracked, error=0.0003)
                 exposure = int(round(t * self.CLOCK_HZ))
                 transmit = int(round((t + self.latency) * self.CLOCK_HZ))
@@ -427,9 +430,10 @@ class G1DdsSim:
                     self.band_on = True
                 elif action == "freeze_state":
                     frozen_until = t + args.freeze_seconds
-                elif action in ("mocap_off", "mocap_on"):
+                elif action in ("mocap_off", "mocap_on", "mocap_over"):
                     if self.motive is not None:
-                        self.motive.tracked = action == "mocap_on"
+                        self.motive.tracked = action != "mocap_off"
+                        self.motive.over = action == "mocap_over"
                 elif action == "move":
                     if self.motive is not None:
                         self.motive.move(t)

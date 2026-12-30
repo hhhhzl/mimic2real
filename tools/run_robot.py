@@ -116,6 +116,9 @@ def parse_args():
     mocap.add_argument("--mocap-stop-on-loss", type=float, nargs="?", const=0.2, metavar="SECONDS",
                        help="damp the robot once the newest tracked pose is this old (0.2 s if no number is given); "
                             "without it a policy that reads the pose tracks on without position feedback")
+    mocap.add_argument("--mocap-imu-limit", type=float, default=15.0, metavar="DEG",
+                       help="leave out captured poses whose tilt is further than this from the pelvis IMU's: Motive "
+                            "fits the rigid body the wrong way round (0: take every tracked pose)")
     parser.add_argument("--stop-hold", type=float, default=2.0,
                         help="seconds the damping command is held after a stop signal, before the program exits")
     args = parser.parse_args()
@@ -137,6 +140,8 @@ def mocap_settings(args) -> MocapSettings:
         mount_offset=tuple(float(v) for v in rotate(rotation, args.mocap_mount)),  # to the rigid body's axes
         mount_rotation=tuple(float(v) for v in rotation),
         stop_on_loss=args.mocap_stop_on_loss,
+        **({} if args.mocap_imu_limit > 0 else {"imu_heading_limit": None}),
+        imu_tilt_limit=args.mocap_imu_limit if args.mocap_imu_limit > 0 else None,
         forward_to=args.mocap_forward,
     )
 

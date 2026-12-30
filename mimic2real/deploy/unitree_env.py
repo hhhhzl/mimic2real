@@ -369,7 +369,7 @@ class UnitreeSdkEnv(Environment):
             self.mode_machine_ = msg.mode_machine
         if self.mocap_odometry is not None:
             imu = msg.imu_state
-            self.mocap_odometry.add_imu(self._last_state_time, imu.accelerometer, imu.gyroscope)
+            self.mocap_odometry.add_imu(self._last_state_time, imu.accelerometer, imu.gyroscope, imu.quaternion)
 
     def state_is_fresh(self, timeout: float) -> bool:
         if timeout == 0.0:

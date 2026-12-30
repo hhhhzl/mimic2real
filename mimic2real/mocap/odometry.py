@@ -19,6 +19,12 @@ captured more than ``timeout`` seconds ago; until then the estimate is carried o
 IMU. The capture time comes from Motive's own stamps (``capture_clock``), so a frame that
 waited in the network counts as old, however recently it arrived.
 
+A tracked pose is not always a right one: markers that lie nearly symmetric, or one that moved,
+let Motive fit the rigid body upside down or turned, with "tracked" still set. So every pose is
+compared with the pelvis IMU's orientation at its capture time and left out, like an untracked
+one, when the tilt differs by more than ``imu_tilt_limit`` or the heading, relative to the IMU's,
+has jumped by more than ``imu_heading_limit`` since the last pose taken.
+
 The other rigid bodies in the stream (the balls, say) are kept too: ``others`` holds each
 one's newest pose, its frame counts and its speed. With ``settings.raw_log`` every packet is
 written as received (``natnet.RawLog``), so all bodies and loose markers can be read back at
@@ -31,11 +37,13 @@ This module imports only numpy and the standard library.
 
 from __future__ import annotations
 
+import bisect
 import logging
 import math
 import select
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 
@@ -65,6 +73,8 @@ class MocapSettings:
     timeout: float = 0.2  # s since the capture of the newest tracked pose: not valid
     stop_on_loss: float | None = None  # s without a tracked pose after which the environment stops the robot
     wait: float = 5.0  # s the environment waits for the first tracked pose
+    imu_tilt_limit: float | None = 15.0  # deg between a pose's tilt and the IMU's; more: left out (None: no check)
+    imu_heading_limit: float | None = 20.0  # deg the heading may jump against the IMU's between poses taken
     raw_log: str | None = None  # file for every NatNet packet as received: all rigid bodies and markers
     forward_to: str | None = None  # HOST:PORT that also gets every packet: Motive or a relay sends to one program only
 
@@ -75,6 +85,7 @@ class MocapSettings:
 
 TOO_LATE = 0.5  # s: frames older than this on arrival are counted and left out
 WAITED = 0.05  # s: a frame that waited this long in the network counts as delayed
+IMU_NEAR = 0.05  # s: a pose is compared with the IMU only if a sample this close to its capture is kept
 OTHER_SPEED_GAP = 0.1  # s: an other body's speed only between tracked poses this close
 
 
@@ -132,9 +143,14 @@ class MocapOdometry:
             )
         self.source = source
         self.capture_clock = CaptureClock()
-        self.counts = {"frames": 0, "skipped": 0, "untracked": 0, "absent": 0, "errors": 0, "delayed": 0, "too_late": 0}
+        self.counts = {"frames": 0, "skipped": 0, "untracked": 0, "absent": 0, "errors": 0, "delayed": 0, "too_late": 0,
+                       "against_imu": 0}
         self.longest_wait = 0.0  # s the longest a frame waited in the network
         self.others: dict[int, OtherBody] = {}
+        self._imu_orientations: deque = deque(maxlen=250)  # (stamp, wxyz) as received
+        self._heading = None  # rad from the IMU's heading to the captured one, at the last pose taken
+        self._disagreeing = False
+        self.largest_disagreement = {"tilt": 0.0, "heading": 0.0}  # deg, over the poses left out
         self._last_number = None
         self._latencies: list[float] = []
         self._zero = None  # (inverse yaw quaternion, floor position) of the born place
@@ -203,7 +219,43 @@ class MocapOdometry:
         if received - captured > TOO_LATE:  # a pause's backlog: only its end is worth the time it takes
             self.counts["too_late"] += 1
             return
+        if not self._agrees_with_imu(captured, body.quaternion):
+            self.counts["against_imu"] += 1
+            return
         self.estimator.add_capture(captured, received, frame.number, body.position, body.quaternion)
+
+    def _agrees_with_imu(self, captured, quaternion):
+        """Whether the rigid body's orientation fits the IMU's at the capture time (see the module
+        docstring). True when there is no IMU orientation to compare with."""
+        s = self.settings
+        samples = list(self._imu_orientations)  # a copy: the low-state handler appends meanwhile
+        if not samples:
+            return True
+        k = bisect.bisect_left(samples, captured, key=lambda sample: sample[0])
+        stamp, imu = min(samples[max(0, k - 1):k + 1], key=lambda sample: abs(sample[0] - captured))
+        if abs(stamp - captured) > IMU_NEAR or not np.linalg.norm(imu) > 0.5:
+            return True
+        pelvis = normalize(multiply(normalize(quaternion), s.mount_rotation))
+        imu = multiply(normalize(imu), conjugate(np.asarray(s.imu_rotation, np.float64)))
+        w, x, y, z = multiply(pelvis, conjugate(imu))
+        tilt = 2.0 * math.degrees(math.atan2(math.hypot(x, y), math.hypot(w, z)))
+        heading = 2.0 * math.atan2(z, w)
+        jump = 0.0 if self._heading is None else abs(math.degrees(math.remainder(heading - self._heading, math.tau)))
+        agrees = ((s.imu_tilt_limit is None or tilt <= s.imu_tilt_limit)
+                  and (s.imu_heading_limit is None or jump <= s.imu_heading_limit))
+        if agrees:
+            self._heading = heading
+        else:
+            largest = self.largest_disagreement
+            largest["tilt"], largest["heading"] = max(largest["tilt"], tilt), max(largest["heading"], jump)
+        if agrees == self._disagreeing:
+            self._disagreeing = not agrees
+            if agrees:
+                logger.info("[MocapOdometry] the rigid body's orientation agrees with the IMU's again")
+            else:
+                logger.warning(f"[MocapOdometry] the rigid body's orientation is off the IMU's (tilt {tilt:.0f} deg, "
+                               f"heading jump {jump:.0f} deg): its poses are left out until it agrees again")
+        return agrees
 
     def _take_other(self, b, frame, received):
         other = self.others.get(b.id)
@@ -230,10 +282,13 @@ class MocapOdometry:
         """Streaming IDs of the other rigid bodies seen so far."""
         return set(self.others)
 
-    def add_imu(self, stamp, specific_force, gyro):
+    def add_imu(self, stamp, specific_force, gyro, quaternion=None):
         """One pelvis IMU sample (the robot environment's low-state handler calls this, 250
-        times a second: it only stores the sample)."""
+        times a second: it only stores the sample). ``quaternion``: the IMU's own orientation,
+        wxyz; without it the captured poses are not checked."""
         self.estimator.add_imu(stamp, specific_force, gyro)
+        if quaternion is not None:
+            self._imu_orientations.append((stamp, quaternion))
 
     # The control loop ------------------------------------------------------
 
@@ -367,6 +422,12 @@ class MocapOdometry:
                        f"(rigid bodies in it: {seen}).")
         elif c["frames"] and c["untracked"] and c["untracked"] + c["absent"] == c["frames"]:
             out.append(f"Rigid body {self.settings.body_id} is never tracked: are its markers seen?")
+        if c["against_imu"]:
+            largest = self.largest_disagreement
+            out.append(f"Rigid body {self.settings.body_id} was turned against the pelvis IMU in {c['against_imu']} of "
+                       f"{c['frames']} frames (tilt up to {largest['tilt']:.0f} deg, heading jumps up to "
+                       f"{largest['heading']:.0f} deg), which were left out: Motive fits it the wrong way round. Is a "
+                       "marker loose, or their layout nearly symmetric?")
         if self.longest_wait > self.settings.timeout:
             out.append(f"Frames waited up to {self.longest_wait:.2f} s in the network ({c['delayed']} of {c['frames']} over "
                        f"{WAITED * 1e3:.0f} ms): the pose was lost meanwhile although the markers may have been seen.")
