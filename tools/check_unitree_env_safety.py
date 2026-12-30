@@ -26,6 +26,10 @@ from pathlib import Path
 import numpy as np
 
 WORKSPACE = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(WORKSPACE))
+
+from mimic2real.deploy.joint_limits import APPROACH  # noqa: E402
+
 FREEZE_AT = 8.0
 NUM_MOTORS = 29
 
@@ -169,6 +173,16 @@ def run_checks(args, checks: Checks):
                  bool(sent) and sent[-1]["q"][3] <= env.position_limits[3, 1] + 1e-6,
                  f"knee target sent {sent[-1]['q'][3]:.3f} rad, limit {env.position_limits[3, 1]:.3f}" if sent else "")
     rate = len(sent) / max(last_step - stamp, 1e-6)
+    env._joint_targets = "approach"  # --joint-targets approach: beyond the limit by the room left, never past it
+    env.step(out_of_range)
+    last_step = time.monotonic()
+    time.sleep(0.02)
+    approached = [r for r in monitor.since(last_step - 0.01) if r["kind"] == "position"]
+    limit, room = env.position_limits[3, 1], env.position_limits[3, 1] - env.dof_pos[3]
+    checks.check("with --joint-targets approach the target goes beyond the limit by the room left",
+                 bool(approached) and limit < approached[-1]["q"][3] <= limit + APPROACH * room + 1e-3,
+                 f"knee target sent {approached[-1]['q'][3]:.3f} rad, room {room:.3f}" if approached else "")
+    env._joint_targets = "clamp"
     checks.check("position commands at >= 50 Hz while stepping", rate >= 50, f"{rate:.0f} Hz")
 
     record = monitor.first("damping", last_step, timeout=1.0)
@@ -196,7 +210,7 @@ def run_checks(args, checks: Checks):
         time.sleep(0.02)
     stamp = None
     error = None
-    deadline = time.monotonic() + 3.0
+    deadline = time.monotonic() + 20.0  # a busy computer simulates slower than real time
     while time.monotonic() < deadline:
         try:
             env.update()

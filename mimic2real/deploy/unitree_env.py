@@ -2,7 +2,7 @@
 
 Adapted from RoboJuDo-Plus ``robojudo/environment/unitree_env.py`` (commit bc8652a,
 CC BY 4.0, Copyright (c) 2025 HansZ8) and changed to follow its ``UnitreeCppEnv``:
-writer thread, command modes, joint-limit clamp, watchdogs and state checks, and with
+writer thread, command modes, joint limits (``joint_limits``), watchdogs and state checks, and with
 motion capture as a fourth odometry source (``odometry_type="MOCAP"``, ``mimic2real.mocap``).
 """
 
@@ -45,6 +45,8 @@ from unitree_sdk2py.idl.unitree_hg.msg.dds_ import LowCmd_ as LowCmdHG  # type: 
 from unitree_sdk2py.idl.unitree_hg.msg.dds_ import LowState_ as LowStateHG  # type: ignore
 from unitree_sdk2py.utils.crc import CRC  # type: ignore
 from unitree_sdk2py.utils.thread import RecurrentThread  # type: ignore
+
+from mimic2real.deploy.joint_limits import limit_targets
 
 logger = logging.getLogger(__name__)
 
@@ -128,10 +130,11 @@ class UnitreeSdkEnv(Environment):
         self._update_low_state = None  # LowState message the latest update() read
         self._update_count = 0  # update() calls that completed
         self._step_count = 0  # step() calls
-        self._last_pd_target = None  # target of the latest step(), before the joint-limit clamp
+        self._last_pd_target = None  # target of the latest step(), before the joint limits
         # Motion capture (odometry_type "MOCAP"); fed with the pelvis IMU by the low-state handler.
         self.mocap_odometry = None
         self._mocap_was_valid = None
+        self._joint_targets = getattr(cfg_env, "joint_targets", "clamp")
         super().__init__(cfg_env=cfg_env, device=device)
 
         self.RemoteControllerHandler = None
@@ -479,7 +482,8 @@ class UnitreeSdkEnv(Environment):
             self.command_damping(self.cfg_env.unitree.shutdown_damping)
             raise FloatingPointError("UnitreeSdkEnv received a non-finite PD target; damping commands were sent")
 
-        clipped_positions = np.clip(positions, self.position_limits[:, 0], self.position_limits[:, 1])
+        clipped_positions = limit_targets(self._joint_targets, positions, self.position_limits,
+                                          self._dof_pos, self._dof_vel)
         clipped_indices = np.flatnonzero(clipped_positions != positions)
         now = time.monotonic()
         if len(clipped_indices) and now - self._last_clamp_log_time >= 1.0:

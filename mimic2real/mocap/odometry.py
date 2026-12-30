@@ -22,7 +22,9 @@ waited in the network counts as old, however recently it arrived.
 The other rigid bodies in the stream (the balls, say) are kept too: ``others`` holds each
 one's newest pose, its frame counts and its speed. With ``settings.raw_log`` every packet is
 written as received (``natnet.RawLog``), so all bodies and loose markers can be read back at
-Motive's full rate (``natnet.raw_log_bodies``); its receive times use this object's clock.
+Motive's full rate (``natnet.raw_log_bodies``); its receive times use this object's clock. With
+``settings.forward_to`` every packet also goes to another program, which reads it as from a relay
+(``server=None``).
 
 This module imports only numpy and the standard library.
 """
@@ -64,6 +66,7 @@ class MocapSettings:
     stop_on_loss: float | None = None  # s without a tracked pose after which the environment stops the robot
     wait: float = 5.0  # s the environment waits for the first tracked pose
     raw_log: str | None = None  # file for every NatNet packet as received: all rigid bodies and markers
+    forward_to: str | None = None  # HOST:PORT that also gets every packet: Motive or a relay sends to one program only
 
     def pelvis_settings(self) -> PelvisSettings:
         names = {f.name for f in fields(PelvisSettings)}
@@ -108,18 +111,23 @@ class MocapOdometry:
         self.settings = settings
         self.clock = clock
         self.estimator = PelvisEstimator(settings.pelvis_settings())
-        self.raw = None
+        self.raw = self.forward = None
         if source is None:
+            taps = []
             if settings.raw_log:
                 Path(settings.raw_log).parent.mkdir(parents=True, exist_ok=True)
                 self.raw = natnet.RawLog(settings.raw_log)
+                taps.append(self.raw.write)
+            if settings.forward_to:
+                self.forward = natnet.Forwarder(settings.forward_to)
+                taps.append(self.forward.write)
             source = natnet.NatNetSource(
                 settings.local_ip,
                 settings.server,
                 multicast=settings.multicast,
                 data_port=settings.data_port,
                 command_port=settings.command_port,
-                tap=None if self.raw is None else self.raw.write,
+                tap=(lambda received, packet: [tap(received, packet) for tap in taps]) if taps else None,
                 clock=clock,
             )
         self.source = source
@@ -307,6 +315,11 @@ class MocapOdometry:
         return None if self._estimate is None else self._estimate.quaternion.copy()
 
     @property
+    def world_velocity(self):
+        """The newest valid estimate's linear velocity in Motive's frame (m/s), or None."""
+        return None if self._estimate is None else self._estimate.linear_velocity.copy()
+
+    @property
     def estimate_time(self):
         """The time (this host's monotonic clock) the newest valid estimate holds for, or None."""
         return None if self._estimate is None else self._estimate.time
@@ -340,6 +353,8 @@ class MocapOdometry:
             out["source"] = describe()
         if self.raw is not None:
             out["raw_log"] = {"path": str(self.settings.raw_log), "packets": self.raw.count}
+        if self.forward is not None:
+            out["forwarded"] = {"to": self.settings.forward_to, "packets": self.forward.count}
         return out
 
     def problems(self) -> list[str]:
@@ -363,5 +378,6 @@ class MocapOdometry:
             self._thread.join(timeout=1.0)
             self._thread = None
         self.source.close()
-        if self.raw is not None:
-            self.raw.close()
+        for tap in (self.raw, self.forward):
+            if tap is not None:
+                tap.close()

@@ -50,7 +50,7 @@ Everything to the right of the bundle is written once. Adding a method means wri
 |---|---|---|
 | Training on a Mac | supermimic_mjlab on CPU MuJoCo and MPS; 39/40 clips in 33.9 h on an M2 16 GB (measured) | a faster trainer; others reach similar scores in well under an hour on bigger Macs |
 | Training on NVIDIA | upstream's command; several GPUs of one machine with our patch | the patch has run only on the CPU, the multi-GPU part as two processes |
-| Policies on the robot | released supermimic_mjlab, Mac-trained, Kyrie | each needs its own loader and config; Kyrie's uses a separate program |
+| Policies on the robot | released supermimic_mjlab, Mac-trained, Kyrie, official SuperMimic; MimicNow, PartyMimic, BlinkMimic and XMimic load too, not yet run on the robot | each format needs its own loader and config; Kyrie's uses a separate program |
 | Robot control from a Mac | working: safety checks, watchdogs, remote control | per-step recording, a stable network link |
 | Checks before the robot | headless simulation, simulated robot over DDS | a test that a policy's inputs are built as in training |
 | Robot results | 6 runs, no falls; 4 ended when the link dropped | joint-level comparison with simulation |
@@ -63,9 +63,12 @@ Everything to the right of the bundle is written once. Adding a method means wri
 |---|---|---|---|---|---|---|
 | [supermimic_mjlab](https://github.com/Breezewrf/supermimic_mjlab) | NVIDIA; Mac with our patch | 4 h, RTX A6000 | yes | G1 23-DoF by its authors, 29-DoF here | Apache-2.0 | in use |
 | [SuperMimic](https://github.com/HybridRobotics/supermimic) (official) | NVIDIA | – | – | – | Apache-2.0 | import its ONNX |
-| [BlinkMimic](https://github.com/fuyichen0725/blinkmimic) | NVIDIA | about 3 min, RTX 4090 | no | not reported | MIT | first new NVIDIA recipe |
+| [BlinkMimic](https://github.com/fuyichen0725/blinkmimic) | NVIDIA | about 3 min, RTX 4090 | no | not reported | MIT | its checkpoints load; first new NVIDIA recipe |
 | [InstantTrack](https://github.com/Huy-Quang-Dao/instantTrack) | NVIDIA | 15 min, RTX 5090 | – | G1, seven segments | MIT | same export format as BlinkMimic |
-| [BlinkMimic 2](https://github.com/jyl681/blinkmimic2) | NVIDIA | 15.5 min, RTX 4090, 129,491 clips | yes, non-commercial | not reported | MIT | later: one policy for many motions |
+| [BlinkMimic 2](https://github.com/jyl681/blinkmimic2) | NVIDIA | 15.5 min, RTX 4090, 129,491 clips | yes, non-commercial | not reported | MIT | loads: one policy for many motions |
+| [MimicNow](https://github.com/wangyenjen/MimicNow) | NVIDIA | 15 min, RTX 5090, 129,514 clips | yes | – | Apache-2.0 | loads: one policy for many motions |
+| [PartyMimic](https://github.com/Roboparty/PartyMimic) | NVIDIA | about 30 min, RTX 4090, 41 h of motion | yes, partly non-commercial data | – | MIT | loads |
+| [XMimic](https://github.com/nico-bohlinger/xmimic) | NVIDIA | 58 s, H100, 129,514 clips | no | – | MIT | its checkpoints load |
 | [BeyondMimic](https://github.com/HybridRobotics/whole_body_tracking) | NVIDIA, Isaac Lab | – | – | yes | MIT | import; its ONNX layout is the most common one |
 | [SONIC](https://github.com/NVlabs/GR00T-WholeBodyControl) | NVIDIA, Isaac Lab; 64+ GPUs recommended even for fine-tuning | – | yes, NVIDIA Open Model License | yes | Apache-2.0 | import the released model, do not train |
 | [ProtoMotions](https://github.com/NVlabs/ProtoMotions) | NVIDIA | – | – | yes | Apache-2.0 | RoboJuDo-Plus already loads it |

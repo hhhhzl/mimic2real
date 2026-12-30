@@ -16,6 +16,9 @@ and differs from the original in these points:
   * with motion capture the rigid body's turn on the pelvis is checked: its tilt against the IMU's
     before the start (a policy that reads the captured pose does not start when they differ), and
     the whole turn from the run's own record at the end, printed and kept as mount.json;
+  * --motion-library gives the policy other motions to switch to while it runs, asked for by another
+    program on this computer through --command-port (mimic2real.deploy.motion_switch;
+    docs/deployment.md, "Motions on request"); --mocap-forward passes that program Motive's stream;
   * --policy-dir picks the exported official SuperMimic policy, whose configs need --mocap-body;
   * SIGTERM, SIGHUP and SIGINT (Ctrl+C) damp the robot, hold the damping --stop-hold seconds and
     then exit, as L1+R1+A does; an error in the loop also damps before the program ends. So a
@@ -52,6 +55,7 @@ import robojudo.pipeline
 from robojudo.config.config_manager import ConfigManager
 
 import mimic2real.deploy.g1_supermimic_cfg  # noqa: F401  (registers the configs)
+from mimic2real.deploy.motion_switch import CommandPort, library_files
 from mimic2real.deploy.tick_recorder import TickRecorder, check_record_dir, default_record_dir, load_record
 from mimic2real.mocap.mount import mount_report, tilt_difference_deg
 from mimic2real.mocap.odometry import MocapSettings
@@ -73,8 +77,18 @@ def parse_args():
     parser.add_argument("--net-if", help="robot-facing network interface instead of the config's")
     parser.add_argument("--policy-dir", type=Path,
                         help="exported official SuperMimic policy folder instead of the config's")
+    parser.add_argument("--checkpoint", type=Path, help="policy checkpoint file instead of the config's")
+    parser.add_argument("--joint-targets", choices=("clamp", "approach"), default="clamp",
+                        help="PD targets beyond the joint limits: cut at the limit (default), or let through as far as "
+                             "the joint still has room to it (mimic2real.deploy.joint_limits)")
     parser.add_argument("--motion", help="reference clip instead of the config's: a .npz path, or a clip name "
                         "looked up in the folder of the config's own clip")
+    switch = parser.add_argument_group("motions on request, from another program on this computer")
+    switch.add_argument("--motion-library", nargs="+", type=Path, metavar="PATH",
+                        help="motions to switch to while --motion plays or holds its last frame: .npz files or folders")
+    switch.add_argument("--command-port", type=int, default=1520, help="UDP port the requests come in on")
+    switch.add_argument("--state-to", default="127.0.0.1:1521", metavar="[HOST:]PORT",
+                        help="where the robot's state goes every tick")
     record = parser.add_mutually_exclusive_group()
     record.add_argument("--record-dir", type=Path, help="new or empty folder for the per-tick record "
                         "(default: outputs/robot_logs/<UTC time>_<config>/)")
@@ -89,6 +103,8 @@ def parse_args():
                        help="join Motive's multicast group (default group 239.255.42.99) instead of unicast")
     mocap.add_argument("--mocap-local-ip", default="0.0.0.0", help="this host's address on Motive's network")
     mocap.add_argument("--mocap-port", type=int, default=1511, help="data port (and the relay's target port)")
+    mocap.add_argument("--mocap-forward", metavar="[HOST:]PORT",
+                       help="also send every packet of Motive's stream there, for a second program that reads it")
     mocap.add_argument("--mocap-mount", type=float, nargs=3, metavar=("X", "Y", "Z"), default=(0.0, 0.0, 0.0),
                        help="the pelvis origin from the rigid body's pivot, m, along the pelvis's own axes "
                             "(forward, left, up)")
@@ -121,6 +137,7 @@ def mocap_settings(args) -> MocapSettings:
         mount_offset=tuple(float(v) for v in rotate(rotation, args.mocap_mount)),  # to the rigid body's axes
         mount_rotation=tuple(float(v) for v in rotation),
         stop_on_loss=args.mocap_stop_on_loss,
+        forward_to=args.mocap_forward,
     )
 
 
@@ -141,6 +158,14 @@ def load_config(args):
             raise SystemExit(f"motion clip not found: {motion}")
         cfg.policy = cfg.policy.model_copy(update={"motion_file": motion.resolve()})
         logger.info(f"Using motion: {cfg.policy.motion_file}")
+    if args.motion_library:
+        from mimic2real.deploy.g1_supermimic_cfg import with_motion_library
+
+        try:
+            files = [f for path in args.motion_library for f in library_files(path)]
+            cfg.policy = with_motion_library(cfg.policy, files)
+        except (FileNotFoundError, ValueError) as exc:
+            raise SystemExit(f"--motion-library: {exc}") from None
     if args.policy_dir is not None:
         if not hasattr(cfg.policy, "policy_dir"):
             raise SystemExit(f"--policy-dir applies to the official SuperMimic configs; {args.config} has none")
@@ -148,6 +173,20 @@ def load_config(args):
             raise SystemExit(f"no policy_manifest.json in {args.policy_dir}")
         cfg.policy = cfg.policy.model_copy(update={"policy_dir": args.policy_dir.resolve()})
         logger.info(f"Using policy: {cfg.policy.policy_dir}")
+    if args.checkpoint is not None:
+        if "checkpoint" not in type(cfg.policy).model_fields:
+            raise SystemExit(f"--checkpoint does not apply to {args.config}")
+        if not args.checkpoint.is_file():
+            raise SystemExit(f"no checkpoint at {args.checkpoint}")
+        cfg.policy = cfg.policy.model_copy(update={"checkpoint": args.checkpoint.resolve()})
+        logger.info(f"Using policy: {cfg.policy.checkpoint}")
+    if args.joint_targets != "clamp":
+        from mimic2real.deploy.g1_supermimic_cfg import G1MocapRealEnvCfg
+
+        if not isinstance(cfg.env, G1MocapRealEnvCfg):
+            raise SystemExit(f"--joint-targets applies to the real-robot configs in mimic2real.deploy, not {args.config}")
+        cfg.env = cfg.env.model_copy(update={"joint_targets": args.joint_targets})
+        logger.warning("PD targets may go beyond the joint limits while the joints are away from them")
     if getattr(cfg, "mocap_required", False) and args.mocap_body is None:
         raise SystemExit(f"{args.config} reads the pelvis position: start it with motion capture (--mocap-body)")
     if args.mocap_body is not None:
@@ -291,6 +330,15 @@ def report_mount(folder):
     return report
 
 
+def policy_mode(pipeline):
+    """The pipeline's mode by name; a pipeline without modes always runs its policy."""
+    return getattr(getattr(pipeline, "mode", None), "name", "RL_DEFAULT")
+
+
+def policy_running(pipeline):
+    return policy_mode(pipeline) == "RL_DEFAULT"
+
+
 STOP_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
 
 
@@ -364,6 +412,10 @@ def main():
             recorder.close(str(exc))
         raise
 
+    requests = None
+    if args.motion_library:
+        requests = CommandPort(args.command_port, args.state_to)
+        logger.info(f"Motions on request: port {requests.port}; the robot's state goes to {args.state_to}")
     stop = StopSignals()
     stop.install()
     if not cfg.env.is_sim:
@@ -385,9 +437,13 @@ def main():
             start_wall_ns = time.time_ns()
             if recorder is not None:
                 recorder.begin_tick(start_wall_ns, time.monotonic_ns())
+            if requests is not None:
+                requests.poll(pipeline._inner_policy(), policy_running(pipeline))
             pipeline.step()
             if recorder is not None:
                 recorder.end_tick(time.time_ns(), time.monotonic_ns())
+            if requests is not None:
+                requests.publish(env, pipeline._inner_policy(), policy_mode(pipeline), policy_running(pipeline))
             # Busy time includes the recorder's copy, so the sleep below absorbs it.
             busy = time.time() - start_wall_ns * 1e-9
 
@@ -420,6 +476,8 @@ def main():
         raise
     finally:
         stop.restore()
+        if requests is not None:
+            requests.close()
         try:
             close_pipeline(pipeline)
         finally:

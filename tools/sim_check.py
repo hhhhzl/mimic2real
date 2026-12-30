@@ -5,7 +5,7 @@ one seed, headless, and reports whether the robot stayed up, how well it tracked
 the pelvis drifted from the reference. The physics, observation code, inference and PD
 control are RoboJuDo's own, plus these disturbances (combined with "+"):
 
-  nominal      none; PD targets are clamped to the joint limits, as UnitreeSdkEnv does
+  nominal      none
   sensors      IMU tilt bias 1 deg and noise 0.5 deg, gyro bias 0.02 and noise 0.05 rad/s,
                joint encoder bias +-0.01 rad and noise 0.005 rad, joint velocity noise 0.2 rad/s
   latency      15 ms from reading the state to the new targets acting (the action is delayed)
@@ -31,6 +31,10 @@ and two presets: realistic = sensors+latency+gains+mocap, harsh = sensors+latenc
 friction+push+mocap_harsh. Without mocap the pelvis pose (used only by policies whose goal
 needs it) is the simulator's. Policies that do not read the pelvis position ignore mocap.
 
+PD targets beyond the joint limits are cut there, as the robot program does; ``--joint-targets`` picks
+another rule (mimic2real.deploy.joint_limits). The report counts the ticks with a target cut and those
+with a joint at its limit.
+
 A run counts as fallen with the training failure test (pelvis height more than 0.25 m from
 the reference, or projected-gravity z more than 0.8 from it). Drift is the horizontal
 distance between the pelvis and the reference pelvis, both from their first tick, the
@@ -50,6 +54,7 @@ policy, motion and condition).
 
 import argparse
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -64,6 +69,8 @@ import numpy as np
 WORKSPACE = Path(__file__).resolve().parents[1]
 if str(WORKSPACE) not in sys.path:
     sys.path.insert(0, str(WORKSPACE))
+
+from mimic2real.deploy.joint_limits import RULES, limit_targets  # noqa: E402
 
 PRESETS = {
     "realistic": ("sensors", "latency", "gains", "mocap"),
@@ -232,7 +239,7 @@ class SimulatedMotive:
 class Disturbances:
     """Replaces the environment's step and get_data to add the condition's disturbances."""
 
-    def __init__(self, env, parts, rng, *, clamp, duration, uses_pelvis_position):
+    def __init__(self, env, parts, rng, *, joint_targets, duration, uses_pelvis_position):
         import mujoco
 
         from mimic2real.deploy.official_supermimic import quat_multiply
@@ -241,10 +248,11 @@ class Disturbances:
         self.quat_multiply = quat_multiply
         self.env, self.parts, self.rng = env, parts, rng
         self.model, self.data = env.model, env.data
-        self.clamp = clamp
+        self.joint_targets = joint_targets
         self.time = 0.0
         self.limits = np.asarray(env.position_limits, dtype=np.float64)
-        self.overshoot_steps = 0
+        self.cut_steps = 0
+        self.at_limit_steps = 0
         self.steps = 0
         self.original_step = env.step
         self.original_get_data = env.get_data
@@ -331,11 +339,13 @@ class Disturbances:
     def step(self, pd_target, hand_pose=None):
         env, data = self.env, self.data
         target = np.asarray(pd_target, dtype=np.float64)
-        clamped = np.clip(target, self.limits[:, 0], self.limits[:, 1])
+        measured = env.get_data()  # with the sensors' errors, as the robot program sees the joints
+        allowed = limit_targets(self.joint_targets, target, self.limits, measured.dof_pos, measured.dof_vel)
         self.steps += 1
-        if np.any(clamped != target):
-            self.overshoot_steps += 1
-        target = clamped if self.clamp else target
+        self.cut_steps += int(np.any(allowed != target))
+        joints = np.asarray(env.dof_pos)
+        self.at_limit_steps += int(np.any((joints < self.limits[:, 0] + 0.01) | (joints > self.limits[:, 1] - 0.01)))
+        target = allowed
         if self.previous_target is None:
             self.previous_target = target
         for substep in range(env.sim_decimation):
@@ -390,9 +400,13 @@ class Disturbances:
         return env_data
 
 
-def run_episode(config, motion, condition, seed, *, policy_dir=None, checkpoint=None, steps=1500, clamp=True,
-                trace=None):
-    """One episode; returns the report (a dict). ``trace``: write per-tick arrays to this .npz."""
+def run_episode(config, motion, condition, seed, *, policy_dir=None, checkpoint=None, steps=None,
+                joint_targets="clamp", trace=None, library=(), inserts=()):
+    """One episode; returns the report (a dict). ``trace``: write per-tick arrays to this .npz.
+
+    ``library``, ``inserts``: motions the policy can switch to, and ``(name, second)`` for each time
+    one is asked for, as another program would on the robot; without ``steps`` the episode then ends
+    2 s after the last one is over."""
     import mujoco_viewer
 
     mujoco_viewer.MujocoViewer = _HeadlessViewer
@@ -400,6 +414,7 @@ def run_episode(config, motion, condition, seed, *, policy_dir=None, checkpoint=
     from robojudo.config.config_manager import ConfigManager
 
     import mimic2real.deploy.g1_supermimic_cfg  # noqa: F401  (registers the configs)
+    from mimic2real.deploy.motion_switch import library_files, reference_poses
     from mimic2real.deploy.official_supermimic import ReferenceMotion
 
     parts = parts_of(condition)
@@ -415,6 +430,9 @@ def run_episode(config, motion, condition, seed, *, policy_dir=None, checkpoint=
     if checkpoint is not None:
         update["checkpoint"] = Path(checkpoint).resolve()
     cfg.policy = cfg.policy.model_copy(update=update)
+    files = [f for path in library for f in library_files(path)]
+    if files:
+        cfg.policy = mimic2real.deploy.g1_supermimic_cfg.with_motion_library(cfg.policy, files)
     if hasattr(cfg.env, "visualize_extras"):
         cfg.env.visualize_extras = False
     cfg.env.random_heading = False
@@ -422,33 +440,47 @@ def run_episode(config, motion, condition, seed, *, policy_dir=None, checkpoint=
     pipeline = getattr(robojudo.pipeline, cfg.pipeline_type)(cfg=cfg)
     env = pipeline.env
     policy = pipeline._inner_policy()
-    reference = ReferenceMotion(motion, list(env.joint_names))
-    length = min(reference.length, steps)
+    motions = [ReferenceMotion(f, list(env.joint_names)) for f in (motion, *files)]
+    lengths = {m.name: m.length for m in motions}
+    inserts = sorted((round(second * 50), name) for name, second in inserts)
+    if inserts:
+        length = steps or max(tick + lengths[name] for tick, name in inserts) + 100
+    else:
+        length = min(motions[0].length, steps or 1500)
     uses_position = hasattr(policy, "pelvis_pose")
     disturbances = Disturbances(
-        env, parts, rng, clamp=clamp, duration=length / 50.0, uses_pelvis_position=uses_position
+        env, parts, rng, joint_targets=joint_targets, duration=length / 50.0, uses_pelvis_position=uses_position
     )
     feet = [env.model.body(f"{side}_ankle_roll_link").id for side in ("left", "right")]
-    heights, tilts, joint_errors, pelvis_xy, reference_pelvis, step_ms = [], [], [], [], [], []
+    heights, tilts, joint_errors, pelvis_xy, shown, step_ms = [], [], [], [], [], []
+    asked = []
     fell_at, reason = None, None
-    start_yaw = reference_start_yaw = None
+    start_yaw = None
     foot_slip = []
     traced = {}
     for step in range(length):
         t0 = time.perf_counter()
+        for tick, name in inserts:
+            if tick == step:
+                policy.request_motion(name, len(asked))
+        before = getattr(policy, "last_request", None)
         pipeline.step()
+        if getattr(policy, "last_request", None) is not before:
+            asked.append({"at_s": round(step / 50.0, 2), **policy.last_request})
         step_ms.append(1000 * (time.perf_counter() - t0))
         quat = env.data.qpos[3:7]
         height = float(env.data.qpos[2])
         if not np.isfinite(env.data.qpos).all():
             fell_at, reason = step, "non-finite state"
             break
+        index = getattr(policy, "motion_index", 0)
+        reference = motions[index]
         frame = min(max(policy.timestep - 1, 0), reference.length - 1)
         heights.append(height)
         pelvis_xy.append(env.data.qpos[:2].copy())
-        reference_pelvis.append(reference.root_pos[frame])
+        shown.append((index, frame))
         if start_yaw is None:
-            start_yaw, reference_start_yaw = _yaw(quat), _yaw(reference.root_quat[frame])
+            start_yaw = _yaw(quat)
         tilts.append(float(np.degrees(np.arccos(np.clip(_cos_tilt(quat), -1, 1)))))
         joint_errors.append(float(np.abs(np.asarray(env.dof_pos) - reference.joint_pos[frame]).mean()))
         foot_slip.append(env.data.xpos[feet].copy())
@@ -457,6 +489,7 @@ def run_episode(config, motion, condition, seed, *, policy_dir=None, checkpoint=
             traced.setdefault("pelvis_quat_wxyz", []).append(env.data.qpos[3:7].copy())
             traced.setdefault("joint_pos", []).append(np.asarray(env.dof_pos, dtype=np.float64).copy())
             traced.setdefault("frame", []).append(frame)
+            traced.setdefault("motion", []).append(index)
             if disturbances.odometry is not None:
                 o = disturbances.odometry
                 traced.setdefault("odometry_pos", []).append(o.pos)
@@ -469,10 +502,12 @@ def run_episode(config, motion, condition, seed, *, policy_dir=None, checkpoint=
         if height_error > 0.25 or gravity_error > 0.8:
             fell_at, reason = step, "pelvis height" if height_error > 0.25 else "tilt"
             break
-    turn = start_yaw - reference_start_yaw
+    reference_pelvis, reference_quat, _ = reference_poses(
+        [(m.root_pos, m.root_quat, m.joint_pos) for m in motions], *np.array(shown).T)
+    turn = start_yaw - _yaw(reference_quat[0])
     rotation = np.array([[np.cos(turn), -np.sin(turn)], [np.sin(turn), np.cos(turn)]])
     robot_path = np.asarray(pelvis_xy) - pelvis_xy[0]
-    reference_path = (np.asarray(reference_pelvis)[:, :2] - reference_pelvis[0][:2]) @ rotation.T
+    reference_path = (reference_pelvis[:, :2] - reference_pelvis[0, :2]) @ rotation.T
     drift = np.linalg.norm(robot_path - reference_path, axis=1)
     mocap = None
     if disturbances.odometry is not None:
@@ -484,7 +519,7 @@ def run_episode(config, motion, condition, seed, *, policy_dir=None, checkpoint=
     report = {
         "config": config,
         "policy": str(policy_dir or checkpoint or getattr(cfg.policy, "checkpoint", "")),
-        "motion": Path(motion).stem,
+        "motion": "+".join([Path(motion).stem, *(f"{name}@{tick / 50:g}" for tick, name in inserts)]),
         "condition": condition,
         "seed": seed,
         "steps_planned": length,
@@ -498,8 +533,13 @@ def run_episode(config, motion, condition, seed, *, policy_dir=None, checkpoint=
         "drift_mean_m": round(float(drift.mean()), 3),
         "tilt_max_deg": round(max(tilts), 1),
         "pushes": disturbances.pushes,
-        "pd_target_beyond_limits_fraction": round(disturbances.overshoot_steps / max(disturbances.steps, 1), 4),
+        "joint_targets": joint_targets,
+        "target_cut_fraction": round(disturbances.cut_steps / max(disturbances.steps, 1), 4),
+        "joint_at_limit_fraction": round(disturbances.at_limit_steps / max(disturbances.steps, 1), 4),
         "mocap": mocap,
+        "inserted": asked,
+        "drift_after_insert_m": [round(float(drift[min(tick + lengths[name] - 1, len(drift) - 1)]), 3)
+                                 for tick, name in inserts if tick < len(drift)],
         "step_ms_median": round(float(np.median(step_ms)), 2),
         "wall_s": round(time.perf_counter() - started, 1),
     }
@@ -507,6 +547,17 @@ def run_episode(config, motion, condition, seed, *, policy_dir=None, checkpoint=
         np.savez(trace, joint_names=np.asarray(list(env.joint_names)), **{k: np.asarray(v) for k, v in traced.items()})
     env.shutdown()
     return report
+
+
+def parse_inserts(text):
+    """``name@second,name@second`` as [(name, second), ...]."""
+    inserts = []
+    for item in text.split(","):
+        name, _, second = item.partition("@")
+        if not name or not second:
+            raise argparse.ArgumentTypeError(f"{item!r} is not NAME@SECOND")
+        inserts.append((name, float(second)))
+    return inserts
 
 
 def _worker(job):
@@ -582,15 +633,17 @@ def sweep(args):
     jobs = []
     for name, config, location in policies:
         for motion in args.motion:
-            for condition in args.condition:
-                for seed in range(1, args.seeds + 1):
-                    episode = {"config": config, "motion": str(Path(motion).resolve()), "condition": condition,
-                               "seed": seed, "steps": args.steps, "clamp": not args.no_clamp}
-                    if location is not None:
-                        key = "policy_dir" if Path(location).is_dir() else "checkpoint"
-                        episode[key] = str(Path(location).resolve())
-                    jobs.append({"id": f"{name}|{Path(motion).stem}|{condition}|{seed}", "name": name,
-                                 "episode": episode})
+            for inserts, condition, seed in itertools.product(
+                    args.insert or [()], args.condition, range(1, args.seeds + 1)):
+                episode = {"config": config, "motion": str(Path(motion).resolve()), "condition": condition,
+                           "seed": seed, "steps": args.steps, "joint_targets": args.joint_targets,
+                           "library": [str(f.resolve()) for f in args.motion_library], "inserts": inserts}
+                if location is not None:
+                    key = "policy_dir" if Path(location).is_dir() else "checkpoint"
+                    episode[key] = str(Path(location).resolve())
+                label = "+".join([Path(motion).stem, *(f"{n}@{s:g}" for n, s in inserts)])
+                jobs.append({"id": f"{name}|{label}|{condition}|{seed}", "name": name,
+                             "episode": episode})
     episodes_file = out / "episodes.jsonl"
     done = {}
     if episodes_file.exists():
@@ -638,8 +691,7 @@ def main():
     run.add_argument("--motion", required=True)
     run.add_argument("--condition", default="nominal")
     run.add_argument("--seed", type=int, default=1)
-    run.add_argument("--steps", type=int, default=1500, help="at most this many 50 Hz ticks")
-    run.add_argument("--no-clamp", action="store_true", help="do not clamp PD targets to the joint limits")
+    run.add_argument("--steps", type=int, help="at most this many 50 Hz ticks (1500; with --insert, to its end)")
     run.add_argument("--trace", type=Path,
                      help="write per-tick arrays to this .npz: the pelvis pose, the joint positions, the reference "
                           "frame and the odometry (tools/compare_replay.py shows it beside a robot run)")
@@ -650,9 +702,17 @@ def main():
     many.add_argument("--motion", action="append", required=True)
     many.add_argument("--condition", action="append", required=True)
     many.add_argument("--seeds", type=int, default=3)
-    many.add_argument("--steps", type=int, default=1500)
+    many.add_argument("--steps", type=int)
     many.add_argument("--jobs", type=int, default=8)
-    many.add_argument("--no-clamp", action="store_true")
+    for command in (run, many):
+        command.add_argument("--joint-targets", choices=RULES, default="clamp",
+                             help="what is done to PD targets beyond the joint limits (mimic2real.deploy.joint_limits)")
+        command.add_argument("--motion-library", type=Path, nargs="+", default=[], metavar="PATH",
+                             help="motions the policy can switch to (.npz files or folders), as run_robot.py's")
+        command.add_argument("--insert", type=parse_inserts, metavar="NAME@SECOND[,...]",
+                             action="append" if command is many else "store",
+                             help="ask for these library motions at these times, while --motion plays or holds its "
+                                  "last frame (sweep: once per sequence)")
     args = parser.parse_args()
     for condition in getattr(args, "condition", []) if args.command == "sweep" else [args.condition]:
         parts_of(condition)
@@ -662,7 +722,8 @@ def main():
     report_fd = os.dup(1)
     os.dup2(2, 1)
     report = run_episode(args.config, args.motion, args.condition, args.seed, policy_dir=args.policy_dir,
-                         checkpoint=args.checkpoint, steps=args.steps, clamp=not args.no_clamp, trace=args.trace)
+                         checkpoint=args.checkpoint, steps=args.steps, joint_targets=args.joint_targets, trace=args.trace,
+                         library=args.motion_library, inserts=args.insert or ())
     with os.fdopen(report_fd, "w") as stream:
         stream.write(json.dumps(report, indent=2) + "\n")
 

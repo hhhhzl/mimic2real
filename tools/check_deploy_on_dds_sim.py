@@ -20,7 +20,7 @@ as a rigid body, 1 mm noise, 6.7 ms latency, the rigid body 10 cm above the pelv
 program reads it with --mocap-relayed, the markers are hidden for 0.3 s once during the
 run, and the summary compares the recorded pelvis estimate with the simulator's truth.
 
-Usage: .venv-deploy/bin/python tools/check_deploy_on_dds_sim.py --stack robojudo [--run 60]
+Usage: .venv-deploy/bin/python tools/check_deploy_on_dds_sim.py --stack robojudo [--run 60] [-- <run_robot.py options>]
 Logs go to outputs/sim_runs/<stack>-<time>/, and for robojudo the per-tick record to its ticks/.
 """
 
@@ -64,7 +64,8 @@ def make_stack(args, out: Path) -> Stack:
             + (["--motion", str(Path(args.motion).resolve()) if args.motion.endswith(".npz") else args.motion]
                if args.motion else [])
             + (["--mocap-body", str(MOCAP_BODY), "--mocap-relayed", "--mocap-port", str(args.mocap_port),
-                "--mocap-mount", *map(str, -MOCAP_OFFSET)] if args.mocap else []),
+                "--mocap-mount", *map(str, -MOCAP_OFFSET)] if args.mocap else [])
+            + args.program_args,
             steps=[
                 ("ready in PASSIVE_DEFAULT", 180, "Y"),
                 ("JOINT_DEFAULT interpolation complete", 10, "X"),
@@ -174,7 +175,11 @@ def main():
     parser.add_argument("--interface", default="lo0")
     parser.add_argument("--mocap", action="store_true", help="also run motion capture as odometry (robojudo)")
     parser.add_argument("--mocap-port", type=int, default=1511, help="UDP port of the simulated Motive stream")
+    parser.add_argument("program_args", nargs="*", metavar="-- ...",
+                        help="after --, options passed on to run_robot.py as they are (robojudo)")
     args = parser.parse_args()
+    if args.program_args and args.stack != "robojudo":
+        parser.error("options after -- apply to --stack robojudo")
     if args.mocap and args.stack != "robojudo":
         parser.error("--mocap applies to --stack robojudo")
     out = WORKSPACE / "outputs/sim_runs" / f"{args.stack}-{time.strftime('%Y%m%d-%H%M%S')}"

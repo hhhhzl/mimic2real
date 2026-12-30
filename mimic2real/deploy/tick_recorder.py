@@ -145,7 +145,7 @@ FIELDS = (
     ("cmd_enabled", "int8", (), "flag", "env.enabled",
      "1 if the env writes commands; 0 when observe-only or after shutdown (then only damping is written)"),
     ("cmd_q", "float32", "dof", "rad", "env._command_q",
-     "position target as written to LowCmd (after the joint-limit clamp)"),
+     "position target as written to LowCmd (after the joint limits)"),
     ("cmd_dq", "float32", "dof", "rad/s", "env._command_dq",
      "velocity target as written to LowCmd"),
     ("cmd_kp", "float32", "dof", "N*m/rad", "env._command_kp",
@@ -157,7 +157,7 @@ FIELDS = (
     ("cmd_time_mono_ns", "int64", (), "ns", "env._last_command_time",
      "monotonic time the latest position command was set; -1 before the first"),
     ("pd_target", "float32", "dof", "rad", "env._last_pd_target",
-     "PD target passed to env.step() this tick, before the joint-limit clamp; NaN if step() was not called"),
+     "PD target passed to env.step() this tick, before the joint limits; NaN if step() was not called"),
     ("pipeline_mode", "int8", (), "code", "pipeline.mode",
      "pipeline mode; codes in manifest codes.pipeline_mode"),
     ("policy_ran", "int8", (), "flag", "policy.get_action()",
@@ -167,6 +167,8 @@ FIELDS = (
       "NaN if the policy did not run")),
     ("ref_frame", "int32", (), "frame", "policy.get_observation() extras['frame']",
      "reference frame the policy tracked this tick; -1 if the policy did not run"),
+    ("ref_motion", "int16", (), "index", "policy.get_observation() extras['motion_index']",
+     "the motion ref_frame belongs to: 0 the run's own, k the k-th of manifest motion_library; -1 if the policy did not run"),
 )
 FIELD_NAMES = tuple(spec[0] for spec in FIELDS)
 _INDEX = {name: k for k, name in enumerate(FIELD_NAMES)}
@@ -202,10 +204,10 @@ class _Snapshot:
 class _PolicyTap:
     """Filled by the policy wrappers during pipeline.step()."""
 
-    __slots__ = ("ran", "action", "frame")
+    __slots__ = ("ran", "action", "frame", "motion")
 
     def __init__(self):
-        self.ran, self.action, self.frame = False, None, -1
+        self.ran, self.action, self.frame, self.motion = False, None, -1, -1
 
 
 class TickRecorder:
@@ -407,7 +409,7 @@ class TickRecorder:
         else:
             mark(["pipeline_mode"], f"pipeline {type(pipeline).__name__} has no mode")
 
-        policy_fields = ["policy_ran", "action_raw", "ref_frame"]
+        policy_fields = ["policy_ran", "action_raw", "ref_frame", "ref_motion"]
         if inner is None:
             mark(policy_fields, f"pipeline {type(pipeline).__name__} has no policy")
         else:
@@ -420,11 +422,15 @@ class TickRecorder:
             else:
                 mark(["policy_ran", "action_raw"], f"policy {type(inner).__name__} has no get_action to wrap")
             if _motion_file(inner) is None:
-                mark(["ref_frame"], f"policy {type(inner).__name__} has no motion_file")
+                mark(["ref_frame", "ref_motion"], f"policy {type(inner).__name__} has no motion_file")
             elif self._hook(inner, "get_observation", self._wrap_get_observation()):
                 getters["ref_frame"] = lambda: tap.frame
+                if getattr(inner, "library", None):
+                    getters["ref_motion"] = lambda: tap.motion
+                else:
+                    mark(["ref_motion"], "the run has one motion only")
             else:
-                mark(["ref_frame"], f"policy {type(inner).__name__} has no get_observation to wrap")
+                mark(["ref_frame", "ref_motion"], f"policy {type(inner).__name__} has no get_observation to wrap")
 
         # Try each getter once with the current state: shapes must match, errors mean absent.
         self._snapshot()
@@ -495,6 +501,7 @@ class TickRecorder:
                     frame = result[1].get("frame")
                     if frame is not None:
                         tap.frame = int(frame)
+                        tap.motion = int(result[1].get("motion_index", 0))
                 except Exception:
                     pass
                 return result
@@ -776,6 +783,7 @@ class TickRecorder:
                 "joint_to_motor": self._motor_index.tolist(),
                 "default_pos": attr(env, "default_pos"),
                 "position_limits": attr(env, "position_limits"),
+                "joint_targets": getattr(cfg_env, "joint_targets", "clamp"),
                 "torque_limits": attr(env, "torque_limits"),
                 "stiffness_at_start": attr(env, "stiffness"),
                 "damping_at_start": attr(env, "damping"),
@@ -784,6 +792,8 @@ class TickRecorder:
                          "dt": attr(pipeline, "dt"), "run_fullspeed": attr(cfg, "run_fullspeed")},
             "policy": policy,
             "motion": motion_info,
+            "motion_library": [{"name": path.stem, **(_file_info(path) or {})}
+                               for path in getattr(inner, "motion_files", [])[1:]],
             "codes": {
                 "cmd_mode": {str(code): getattr(member, "name", str(member))
                              for member, code in self.cmd_mode_codes.items()},

@@ -2,9 +2,10 @@
 
 Train a humanoid motion-tracking policy, check it in simulation and run it on a real robot.
 
-Today it covers SuperMimic policies on a 29-DoF Unitree G1. You can train on an Apple-silicon Mac
+Today it covers SuperMimic policies on a 29-DoF Unitree G1, and plays policies of MimicNow, PartyMimic,
+BlinkMimic and XMimic on it. You can train on an Apple-silicon Mac
 or on an NVIDIA GPU, and control the robot from the Mac over Ethernet. Where the project is going,
-including other trackers such as SONIC and BlinkMimic, is in [docs/plan.md](docs/plan.md).
+including other trackers such as SONIC, is in [docs/plan.md](docs/plan.md).
 
 **Tested on the real G1 29-DoF:**
 
@@ -158,12 +159,13 @@ processes, not yet on NVIDIA GPUs. How it works, and how to resume, is in
 
 ## 3. Sim2real
 
-Two sets of configs are ready to use:
+Ready to use:
 
 | checkpoint | simulation | robot |
 |---|---|---|
 | released supermimic_mjlab | `g1_supermimic_motion` | `g1_supermimic_motion_real` |
 | your own training run (`outputs/supermimic/m2_aligned`) | `g1_supermimic_motion_mac` | `g1_supermimic_motion_real_mac` |
+| [MimicNow, PartyMimic, BlinkMimic 2](docs/deployment.md#mimicnow-partymimic-blinkmimic-and-xmimic), after `tools/download_trackers.py` (not yet tried on the robot) | `g1_mimicnow_motion`, `g1_partymimic_motion`, `g1_blinkmimic_motion` | the same with `_real` |
 
 ### Check in simulation first
 
@@ -260,7 +262,7 @@ and every measurement are in [docs/results.md](docs/results.md).
 | document | contents |
 |---|---|
 | [docs/training.md](docs/training.md) | resume, evaluate, memory and time on a Mac, several GPUs, differences from the official SuperMimic |
-| [docs/deployment.md](docs/deployment.md) | robot checklist, motion capture, macOS changes, the simulated robot |
+| [docs/deployment.md](docs/deployment.md) | robot checklist, motion capture, MimicNow and the other trackers, motions on request, macOS changes, the simulated robot |
 | [docs/first-robot-session.md](docs/first-robot-session.md) | the first session's steps: composite motions with the released and the official policies, motion capture, the program on the robot's own computer driven over WiFi |
 | [docs/results.md](docs/results.md) | robot log by log, sim-to-real gap, reference measurements |
 | [docs/development.md](docs/development.md) | repository layout, all tools, upstream versions and patches |

@@ -244,7 +244,8 @@ def test_every_field_is_recorded_each_tick(tmp_path, motion_file):
     manifest = record.manifest
 
     assert record.n_ticks == 8 and set(record) == set(FIELD_NAMES)
-    assert set(manifest["absent_fields"]) == set(MOCAP_FIELDS)  # odometry DUMMY: no motion capture
+    # Odometry DUMMY: no motion capture; no motion library either.
+    assert set(manifest["absent_fields"]) == {*MOCAP_FIELDS, "ref_motion"}
     assert "mocap" not in manifest
     assert manifest["joint_names"] == pipeline.env.joint_names
     assert manifest["policy"]["joint_names"] == POLICY_JOINTS
@@ -349,7 +350,7 @@ def test_motion_capture_is_recorded_with_its_source_code(tmp_path, motion_file):
     recorder.close("test")
     record = load_record(tmp_path / "rec")
     manifest = record.manifest
-    assert manifest["absent_fields"] == {}
+    assert set(manifest["absent_fields"]) == {"ref_motion"}
     assert manifest["mocap"]["settings"]["body_id"] == 3 and manifest["mocap"]["counts"] == {"frames": 10}
     assert manifest["codes"]["odom_source"]["6"].startswith("MOCAP")
     valid = np.array([n % 4 != 0 for n in states])
@@ -417,7 +418,7 @@ def test_absent_sources_give_fill_values_and_are_listed(tmp_path, motion_file):
 
     expected = {"tau_est", "imu_quat_wxyz", "imu_gyro", "imu_acc", "imu_rpy", "low_state_tick", "cmd_mode",
                 "cmd_q", "cmd_dq", "cmd_kp", "cmd_kd", "cmd_tau", "odom_source", "state_updated",
-                "pipeline_mode", "policy_ran", "action_raw", "ref_frame", *MOCAP_FIELDS}
+                "pipeline_mode", "policy_ran", "action_raw", "ref_frame", "ref_motion", *MOCAP_FIELDS}
     assert set(absent) == expected
     assert "_update_low_state" in absent["tau_est"] and "_command_mode" in absent["cmd_q"]
     assert record.n_ticks == 3

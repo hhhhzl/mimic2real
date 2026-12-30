@@ -68,3 +68,24 @@ def test_the_loss_limit_is_optional_and_in_seconds(monkeypatch):
         return run_robot.mocap_settings(run_robot.parse_args()).stop_on_loss
 
     assert limit() is None and limit("--mocap-stop-on-loss") == 0.2 and limit("--mocap-stop-on-loss", "5") == 5.0
+
+
+def test_another_checkpoint_and_rule_for_the_joint_targets(tmp_path, monkeypatch):
+    pytest.importorskip("onnxruntime")
+    import mimic2real.deploy.g1_supermimic_cfg  # noqa: F401
+
+    def load(*options):
+        monkeypatch.setattr(sys, "argv", ["run_robot.py", *options])
+        return run_robot.load_config(run_robot.parse_args())
+
+    weights = tmp_path / "policy.pt"
+    with pytest.raises(SystemExit, match="no checkpoint"):
+        load("-c", "g1_mimicnow_motion_real", "--checkpoint", str(weights))
+    weights.touch()
+    cfg = load("-c", "g1_mimicnow_motion_real", "--checkpoint", str(weights))
+    assert cfg.policy.checkpoint == weights and cfg.env.joint_targets == "clamp"
+    assert load("-c", "g1_supermimic_motion_real", "--joint-targets", "approach").env.joint_targets == "approach"
+    with pytest.raises(SystemExit, match="does not apply"):
+        load("-c", "g1_official_supermimic_motion_real", "--checkpoint", str(weights))
+    with pytest.raises(SystemExit, match="real-robot configs"):
+        load("-c", "g1_mimicnow_motion", "--joint-targets", "approach")

@@ -246,8 +246,92 @@ rigid body a few degrees off does not tilt the goal.
   measured error comes in again over 0.5 s (`capture_release_s`, `capture_resume_s` of the policy
   config). The robot drifts meanwhile, as a policy without position feedback does.
   `--mocap-stop-on-loss SECONDS` damps it after a loss that long.
-@@SIM@@- `g1_official_supermimic_motion` is the same policy in RoboJuDo's MuJoCo simulation, where the pose
+- `g1_official_supermimic_motion` is the same policy in RoboJuDo's MuJoCo simulation, where the pose
   is the simulator's.
+
+## MimicNow, PartyMimic, BlinkMimic and XMimic
+
+Four trackers that learn a correction to the reference's own joint targets. Their networks see the
+same thing in the same order, so one loader (`mimic2real/deploy/residual_tracker.py`) reads all of
+their checkpoints as their trainers write them, and one policy class plays them.
+
+| method | configs | weights |
+|---|---|---|
+| [MimicNow](https://github.com/wangyenjen/MimicNow) | `g1_mimicnow_motion`, `_real` | public, trained on 129,514 BONES-SEED motions. Code Apache-2.0; the data under the BONES-SEED licence |
+| [PartyMimic](https://github.com/Roboparty/PartyMimic) | `g1_partymimic_motion`, `_real` | public. Code MIT; the weights follow the licences of their motions, some of them non-commercial (LAFAN1) |
+| [BlinkMimic 2](https://github.com/jyl681/blinkmimic2) | `g1_blinkmimic_motion`, `_real` | public, CC BY-NC 4.0 (non-commercial), with credit to Bones Studio. Code MIT |
+| [BlinkMimic](https://github.com/fuyichen0725/blinkmimic) | the same, with `--checkpoint` | none: train with its code (MIT) |
+| [XMimic](https://github.com/nico-bohlinger/xmimic) | `g1_xmimic_motion`, `_real`, with `--checkpoint` | none: train with its code (MIT), without `--pi_body`: its `bones1`, `lafan1` and `lafan4` presets need `--pi_body 0` |
+
+```bash
+.venv-deploy/bin/python tools/download_trackers.py          # the public ones, to policies/<method>/
+.venv-deploy/bin/python tools/sim_check.py run -c g1_mimicnow_motion --motion data/motions/<clip>.npz
+.venv-deploy/bin/python tools/run_robot.py -c g1_mimicnow_motion_real --net-if en7 --motion data/motions/<clip>.npz
+.venv-deploy/bin/python tools/run_robot.py -c g1_xmimic_motion_real --checkpoint <run>/ckpt_<n>.npz ...
+```
+
+For the robot's own computer, copy the weights after the code:
+`tools/robot_remote.py push policies/mimicnow/ policies/mimicnow`.
+
+- They read the onboard sensors only, no motion capture: joint positions and velocities, gyro, tilt, and
+  the pelvis orientation relative to the reference. Nothing brings the robot back when it has
+  drifted from where the reference is. `--mocap-body` still records the pelvis.
+- All four train with SuperMimic's gains, default pose and action scales. The loader compares what a
+  checkpoint says about them with the robot's, and refuses networks it would read wrongly.
+- `tools/check_residual_tracker.py` runs a checkpoint beside its authors' own code, given a checkout
+  of it: over 100 ticks with random joint, tilt and velocity errors the actions of the three public
+  policies differ by less than 1e-5 (the largest actions are 4 to 6). An XMimic file is compared at every
+  load with the example its trainer stores in it.
+- None of the four has been on the robot from this repository. How they do in simulation is in
+  [results.md](results.md#four-more-trackers-in-simulation).
+
+## Motions on request
+
+With `--motion-library` a policy carries more motions than the one it starts with, and another program
+on the same computer can ask for them while it runs. The run starts as always (Y, then X) with
+`--motion`, say a stand, whose last frame is held; so is the last frame of every motion asked for.
+
+```bash
+.venv-deploy/bin/python tools/run_robot.py -c g1_supermimic_motion_real --net-if en7 \
+  --motion data/motions/stand.npz --motion-library data/motions/dodges/ \
+  --mocap-body <ID> --mocap-server <Motive's address> --mocap-forward 1512
+```
+
+- **Requests** are JSON datagrams to `--command-port` (1520, this computer only):
+  `{"play": "side_left", "id": 7, "time": <time.monotonic()>}`. The motion takes over at the next
+  control tick from its first frame, turned and shifted to where the reference stands.
+- **Nothing is blended.** A request is taken only if the motion's first frame continues the reference
+  (joints within 0.05 rad and 0.5 rad/s, height within 2 cm, tilt within 2°), and refused with the reason
+  otherwise. So motions meant to follow each other have to share their first and last pose, and a
+  moving robot finishes its motion first.
+- **State** goes to `--state-to` (127.0.0.1:1521) every tick: mode, motion and frame, the motions that
+  would be taken now, what became of the last request, the captured pelvis and the joints.
+- **`--mocap-forward`** passes every packet of Motive's stream on, so the other program can read the
+  other rigid bodies (a ball) without a second connection.
+- The remote stays in charge: a request does nothing unless the policy is running, and B damps the
+  robot as always.
+- The record holds the motion of every tick (`ref_motion`, names in the manifest's `motion_library`);
+  `compare_replay.py --motion-library` replays it.
+- Try it in simulation first: `tools/sim_check.py run ... --motion-library <folder> --insert side_left@2.0`.
+
+It works with every config here: the released checkpoint, the official actor and the four above.
+
+## PD targets beyond the joint limits
+
+A policy that sends position targets gets torque by moving the target away from the joint: 30 N·m at an
+ankle is a target 1 rad off, often beyond the joint's range although the joint is nowhere near its
+limit. In training nothing stops such targets. The robot program cuts them at the limit
+(`Clamped Unitree PD targets` in the log), which also takes away the torque.
+[results.md](results.md#torque-lost-to-the-joint-limit-clamp) has how much that was on the robot, and what it
+costs in simulation.
+
+| `--joint-targets` | a target beyond the limit |
+|---|---|
+| `clamp` (default) | is cut at the limit |
+| `approach` | may lie beyond it by 4 times the room the joint still has to its limit, so the pull towards the limit fades out on the way and is gone where the joint reaches it |
+
+`approach` has not been on the robot. Try it on the gantry first, with a motion that already works with
+`clamp`. `tools/sim_check.py` takes the same option, and `free` for no limit at all, as in training.
 
 ## Simulation check
 
@@ -296,7 +380,7 @@ and configs.
 |---|---|---|
 | `patches/unitree_sdk2_python-macos.patch` | `RecurrentThread` falls back to a deadline loop with sliced sleeps | the timerfd module is Linux-only, so the import fails |
 | same | CRC computed with zlib (same result) | the per-bit Python loop takes 1.1 ms per message, zlib takes 3.4 µs |
-| `mimic2real/deploy/unitree_env.py` | RoboJuDo-Plus's `UnitreeEnv` rewritten to follow `UnitreeCppEnv`: PD targets clamped to the joint limits, writer thread at the control rate, passive / damping / position command modes, command watchdog, stale-state and non-finite checks, LowState CRC check, `mode_machine` from LowState, motion-switcher release | the upstream Python env lacks the four-mode pipeline API and every safety check; its clamp is commented out |
+| `mimic2real/deploy/unitree_env.py` | RoboJuDo-Plus's `UnitreeEnv` rewritten to follow `UnitreeCppEnv`: PD targets kept [within the joint limits](#pd-targets-beyond-the-joint-limits), writer thread at the control rate, passive / damping / position command modes, command watchdog, stale-state and non-finite checks, LowState CRC check, `mode_machine` from LowState, motion-switcher release | the upstream Python env lacks the four-mode pipeline API and every safety check; its clamp is commented out |
 | `tools/run_robot.py` | RoboJuDo-Plus's `scripts/run_pipeline.py` with sliced sleep in the main loop; `gc.freeze()` after building the pipeline; `--net-if`; `--motion`; per-tick record, `--record-dir`, `--no-record` | `time.sleep` wakes up to 25 ms late; full garbage collections paused the command writer for 20 to 70 ms |
 | `mimic2real/deploy/tick_recorder.py` | the [per-tick record](#per-tick-record); `UnitreeSdkEnv` keeps the LowState message `update()` read, update and step counters and the unclamped target of `step()` for it | the log held events only, so tracking could not be compared with simulation tick by tick |
 | `mimic2real/deploy/g1_supermimic_cfg.py` | `g1_supermimic_motion_real`: released checkpoint, four-mode remote mapping, 100 ms command and state timeouts | real-robot config for the Python env |

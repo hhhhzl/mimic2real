@@ -7,13 +7,14 @@ mimic2real/
   mimic2real/          Python package
     upstream.py            third_party locations and import access to supermimic_mjlab
     backends/mujoco_cpu/   training simulator: model export, batched CPU MuJoCo, SuperMimicEnv on it
-    deploy/                RoboJuDo-Plus additions: robot environment for macOS, G1 SuperMimic configs
+    deploy/                RoboJuDo-Plus additions: robot environment for macOS, G1 configs, policies, tick record
   tools/               command-line tools: data, parity checks, benchmarks, deployment checks
   tests/               pytest checks of the CPU environment and the learner on MPS
   patches/             local changes to two of the third-party checkouts
   assets/              exported training model (<robot>_supermimic.mjb, .json)
   docs/                documentation
   data/                LAFAN1 CSVs, generated clips, parity recordings (not tracked)
+  policies/            downloaded and exported policies (not tracked)
   outputs/             robot logs, simulated-robot runs, comparisons (not tracked)
   third_party/         upstream checkouts as git submodules (see .gitmodules)
     supermimic_mjlab/      training code; local branch `mac` with patches/supermimic_mjlab-mac.patch
@@ -70,6 +71,7 @@ Tools marked "deploy" run with `.venv-deploy/bin/python`, the others with `.venv
 |---|---|
 | `tools/download_lafan.py` | fetch the G1 LAFAN1 retargeting CSVs into `data/lafan1/g1` |
 | `-m mimic2real.backends.mujoco_cpu.export_model` | compile the training scene with mjlab, save it as `.mjb` with joint/actuator mapping and robot constants in `.json`, verify the round trip |
+| `tools/download_trackers.py [mimicnow] [partymimic] [blinkmimic]` | fetch the public weights of these methods into `policies/`, checked by SHA-256 ([licences](deployment.md#mimicnow-partymimic-blinkmimic-and-xmimic)) |
 | `tools/make_hold_clip.py <clip> --end <s> [--hold <s>]` | cut a reference clip where it stands still and hold that frame, so a run can stop partway (e.g. `walk1_subject1 --end 12`: 3.5 m forward, then standing) |
 | `tools/make_synthetic_clip.py squat\|sway [--reps N] [--depth m] [--shift m]` | build an in-place clip that LAFAN1 lacks; feet fixed and flat, center of mass over the feet, starting and ending in the deploy default pose; prints foot drift, joint-limit margin and support margin |
 
@@ -99,12 +101,13 @@ Tools marked "deploy" run with `.venv-deploy/bin/python`, the others with `.venv
 | `tools/run_robot.py -c <config> --net-if <if> [--motion <clip>] [--record-dir <dir> \| --no-record]` | run a RoboJuDo-Plus pipeline on the robot or the simulated robot; records every tick to `outputs/robot_logs/` unless `--no-record` ([deployment.md](deployment.md#per-tick-record)) |
 | `tools/watch_robot_state.py --interface <if>` | read-only first check on the robot: subscribes to LowState, never sends LowCmd; prints rate, gaps, CRC rejects, mode_machine, IMU, motor temperatures and errors, joints at their limits, remote buttons and the motion-switcher mode |
 | `tools/unitree_dds_sim.py` | headless G1 that speaks the robot's low-level DDS interface on `lo0` (see [deployment.md](deployment.md#the-simulated-robot)) |
-| `tools/check_unitree_env_safety.py` | drive `UnitreeSdkEnv` against the simulated robot and check every command mode and watchdog (16 checks) |
+| `tools/check_unitree_env_safety.py` | drive `UnitreeSdkEnv` against the simulated robot and check every command mode, watchdog and rule for the joint limits (17 checks) |
 | `tools/check_deploy_on_dds_sim.py --stack robojudo\|kyrie` | run a whole real-robot program against the simulated robot with a scripted operator: start, default pose, policy, gantry release, stop. Logs and JSON summary in `outputs/sim_runs/` |
 | `tools/robot_remote.py push-code\|push\|start\|stop\|status\|log\|attach\|pull\|shell` | from another machine over SSH (`MIMIC2REAL_ROBOT=user@host`): copy the code and files to the robot's computer, run `run_robot.py` there in tmux, stop it with SIGINT (damping first, never killed), pull the records back ([first-robot-session.md](first-robot-session.md)). Standard library only |
 | `tools/mocap_mount_height.py <record>` | height of the pelvis above the motion-capture rigid body (the Z of `--mocap-mount`) from a standing run's tick record: the pelvis height the joint angles give with the feet flat, minus the rigid body's height; also the value from the reference height |
 | `tools/mocap_mount_rotation.py <record> ...` | how the motion-capture rigid body is turned on the pelvis, from the tilt the IMU and the captured pose show over a run; prints the `--mocap-mount-rotation` argument |
 | `tools/compare_replay.py --record <record> --motion <clip> --sim <trace>` | a robot run, its reference and simulated runs in one MuJoCo scene, as a video or in a window |
+| `tools/check_residual_tracker.py --help` | compare a MimicNow, PartyMimic or BlinkMimic checkpoint in this repository with a checkout of its authors' code: observation, goal and action over a motion |
 | `tools/time_official_actor.py <policy dir>` | load an exported official actor (checked against the trainer's actions) and time single calls on this machine |
 
 **Setup**

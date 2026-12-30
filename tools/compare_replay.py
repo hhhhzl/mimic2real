@@ -9,7 +9,9 @@ Up to three kinds of robot share one floor, each in its own colour:
 
 Each robot is put on the reference's pose at the moment its policy took over, the way the policy
 itself places the reference, so what separates them afterwards is tracking error. A frame shows
-all of them at the same reference frame. The real robot's feet are put on the floor at that
+all of them at the same reference frame. A run that switched motions (``--motion-library``, the files
+in the order the run had them) shows its reference put together from the record, and a simulation of
+the same requests at the same time since the start. The real robot's feet are put on the floor at that
 moment (the mount height of the rigid body may have been off), and the rigid body's turn on the
 pelvis is measured from the record itself (``mimic2real.mocap.mount``). A record without motion
 capture is shown standing in place: joints and tilt only.
@@ -35,6 +37,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from mimic2real.deploy.motion_switch import library_files, reference_poses
 from mimic2real.deploy.tick_recorder import load_record
 from mimic2real.mocap.mount import PelvisAboveFeet, correction_from_record
 
@@ -121,9 +124,25 @@ class Reference:
         self.name = Path(path).stem
         self.length = len(self.joint_pos)
 
+    def switched(self, library, shown):
+        """The reference of a run that switched motions, one frame per step: ``shown`` has the step's
+        motion (0 this one, k the k-th of ``library``) and frame."""
+        motions = [self, *library]
+        order = [[m.joint_names.index(name) for name in self.joint_names] for m in motions]
+        index, frame = np.asarray(shown).T
+        if index.max() >= len(motions):
+            raise SystemExit("the run had more library motions than --motion-library gives")
+        out = Reference.__new__(Reference)
+        out.name, out.length, out.joint_names, out.segments = self.name, len(index), self.joint_names, None
+        out.pos, out.quat, out.joint_pos = reference_poses(
+            [(m.pos, m.quat, m.joint_pos[:, o]) for m, o in zip(motions, order, strict=True)], index, frame)
+        out.labels = [f"{motions[i].name}, frame {f}" for i, f in zip(index, frame, strict=True)]
+        return out
+
     def track(self, frames):
         frames = np.clip(np.asarray(frames), 0, self.length - 1)
-        notes = [f"frame {f}" + (f" ({self.segments[f]})" if self.segments else "") for f in frames]
+        labels = getattr(self, "labels", None)
+        notes = [labels[f] if labels else f"frame {f}" + (f" ({self.segments[f]})" if self.segments else "") for f in frames]
         return Track("reference", "reference", COLOURS["reference"], self.pos[frames], self.quat[frames],
                      self.joint_pos[frames], self.joint_names, notes)
 
@@ -131,7 +150,7 @@ class Reference:
 def real_track(folder, tail_s, correction=None):
     """The record from the tick the policy took over to ``tail_s`` after it gave up control.
 
-    Returns ``(track, reference frame per step, report)``.
+    Returns ``(track, reference motion and frame per step, report)``.
     """
     record = load_record(folder)
     manifest = record.manifest
@@ -171,13 +190,16 @@ def real_track(folder, tail_s, correction=None):
         pos = np.zeros((len(steps), 3))
         pos[:, 2] = [feet.height(joints[k], quat[k]) for k in range(len(steps))]
         report["note"] = "no motion capture in this record: shown in place, feet on the floor"
-    frames = np.asarray(record["ref_frame"])[steps].astype(int)
-    frames = np.maximum.accumulate(np.where(mode[steps] == MODE_RL, frames, -1))  # held after the policy stops
+    motions = np.zeros(len(steps), int)
+    if "ref_motion" in record:
+        motions = np.asarray(record["ref_motion"])[steps].astype(int)
+    held = np.maximum.accumulate(np.where(mode[steps] == MODE_RL, np.arange(len(steps)), 0))  # after the policy stops
+    shown = np.stack((np.maximum(motions, 0), np.asarray(record["ref_frame"])[steps].astype(int)), axis=1)[held]
     notes = []
     for k, step in enumerate(steps):
         name = codes.get(str(int(mode[step])), str(int(mode[step]))).replace("_DEFAULT", "").lower()
         notes.append(("policy" if mode[step] == MODE_RL else name) + ("" if tracked[k] or not tracked.any() else ", capture lost"))
-    return Track("real", "real", COLOURS["real"], pos, quat, joints, names, notes), frames, report
+    return Track("real", "real", COLOURS["real"], pos, quat, joints, names, notes), shown, report
 
 
 def simulation_track(spec, number):
@@ -187,7 +209,9 @@ def simulation_track(spec, number):
             raise SystemExit(f"{path}: no joint positions; record it again with this version of tools/sim_check.py")
         track = Track("simulation", label or Path(path).stem, COLOURS["simulation"][number % 3], trace["pelvis_pos"],
                       trace["pelvis_quat_wxyz"], trace["joint_pos"], trace["joint_names"].tolist())
-        return track, np.asarray(trace["frame"]).astype(int)
+        frame = np.asarray(trace["frame"]).astype(int)
+        motion = np.asarray(trace["motion"]).astype(int) if "motion" in trace.files else np.zeros_like(frame)
+        return track, np.stack((motion, frame), axis=1)
 
 
 # -- drawing -------------------------------------------------------------------------------
@@ -363,13 +387,23 @@ def build(args):
     report, tracks = {}, []
     if args.record:
         correction = None if args.mount_correction is None else np.asarray(args.mount_correction, np.float64)
-        real, frames, report["real"] = real_track(Path(args.record), args.tail, correction)
+        real, shown, report["real"] = real_track(Path(args.record), args.tail, correction)
         tracks.append(real)
     simulations = [simulation_track(spec, number) for number, spec in enumerate(args.sim)]
     if not args.record:
         if not simulations:
             raise SystemExit("give --record, --sim, or both")
-        frames = simulations[0][1]
+        shown = simulations[0][1]
+    if shown[:, 0].any():
+        if reference is None or not args.motion_library:
+            raise SystemExit("the run switched motions: give --motion and its --motion-library")
+        files = [f for path in args.motion_library for f in library_files(path)]
+        reference = reference.switched([Reference(f) for f in files], shown)
+        frames = np.arange(len(shown))
+        simulations = [(track, np.arange(len(played))) for track, played in simulations]  # the same time, not frame
+    else:
+        frames = shown[:, 1]
+        simulations = [(track, played[:, 1]) for track, played in simulations]
     if reference is None:
         anchor_pos, anchor_quat = np.zeros(3), np.array([1.0, 0, 0, 0])
     else:
@@ -397,6 +431,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--record", help="a tick record folder of a robot run")
     parser.add_argument("--motion", help="the reference motion file the run played")
+    parser.add_argument("--motion-library", type=Path, nargs="+", default=[], metavar="PATH",
+                        help="the run's --motion-library, if it switched motions")
     parser.add_argument("--sim", action="append", default=[], metavar="[LABEL=]TRACE.npz",
                         help="a trace of tools/sim_check.py run --trace; repeat for more")
     parser.add_argument("--tail", type=float, default=3.0, help="seconds shown after the policy gave up control")

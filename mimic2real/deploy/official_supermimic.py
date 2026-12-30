@@ -201,6 +201,12 @@ class MotionGoal:
         self.offset = robot_floor - quat_apply(self.heading, start)
         self.aligned = True
 
+    def continue_with(self, motion, frame):
+        """Take ``motion`` as the reference from its frame 0, put where the present one is at ``frame``."""
+        position, quat = self.pelvis([frame])
+        self.motion = motion
+        self.align(position[0], quat[0])
+
     def pelvis(self, frames):
         """The aligned reference pelvis position and orientation at ``frames``."""
         heading = np.broadcast_to(self.heading, (len(frames), 4))

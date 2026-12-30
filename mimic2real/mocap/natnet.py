@@ -372,6 +372,28 @@ class RawLog:
                 yield received, packet
 
 
+class Forwarder:
+    """Sends every packet on to another program (``tap`` of a ``NatNetSource``); that program
+    reads them with a ``NatNetSource`` without a ``server``, as from ``tools/natnet_relay.py``."""
+
+    def __init__(self, to):
+        host, _, port = str(to).rpartition(":")
+        self.address, self.count = (host or "127.0.0.1", int(port)), 0
+        self._socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._socket.setblocking(False)
+
+    def write(self, received, packet):
+        del received
+        try:
+            self._socket.sendto(packet, self.address)
+            self.count += 1
+        except OSError:  # nobody listens, or the buffer is full: this program goes on
+            pass
+
+    def close(self):
+        self._socket.close()
+
+
 def raw_log_bodies(path):
     """``(bodies, markers)`` of a raw log. ``bodies``: Streaming ID -> arrays over the frames
     that carried that rigid body: ``received`` (s, the poller's clock: ``time.monotonic`` in the

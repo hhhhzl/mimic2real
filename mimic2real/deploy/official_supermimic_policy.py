@@ -15,7 +15,8 @@ This class feeds it from RoboJuDo's environment data:
 
 The reference is placed on the robot at the first tick after a reset (heading and floor
 position; heights as recorded), and once more at the first captured pose if motion capture was
-lost at that moment. The action goes out as ``a * action_scale``; the pipeline
+lost at that moment. With a motion library (``mimic2real.deploy.motion_switch``) other motions
+can be put in while it plays. The action goes out as ``a * action_scale``; the pipeline
 adds the default pose, which is the policy's ``action_offset``.
 """
 
@@ -25,6 +26,7 @@ import numpy as np
 from robojudo.policy import Policy, policy_registry
 from robojudo.tools.tool_cfgs import DoFConfig
 
+from mimic2real.deploy.motion_switch import Frame, MotionSwitching
 from mimic2real.deploy.official_supermimic import (
     CapturedPelvis,
     MotionGoal,
@@ -45,7 +47,7 @@ def _wxyz(xyzw, name):
 
 
 @policy_registry.register
-class OfficialSuperMimicMotionPolicy(Policy):
+class OfficialSuperMimicMotionPolicy(MotionSwitching, Policy):
     def __init__(self, cfg_policy, device="cpu"):
         actor = PortableActor(cfg_policy.policy_dir, threads=cfg_policy.torch_num_threads)
         bootstrap = cfg_policy.obs_dof
@@ -74,6 +76,7 @@ class OfficialSuperMimicMotionPolicy(Policy):
         self.goal = MotionGoal(self.motion)
         self.history = SensorHistory()
         self.pelvis = CapturedPelvis(cfg_policy.capture_release_s, cfg_policy.capture_resume_s, 1.0 / cfg_policy.freq)
+        self._load_library(cfg_policy.motion_library)
         self.reset()
         logger.info(
             "Loaded the official SuperMimic actor from %s (%s, goal %s-D) with motion %s (%s frames)",
@@ -93,6 +96,24 @@ class OfficialSuperMimicMotionPolicy(Policy):
         self.timestep = 0
         self._paused = False
         self._odometry_valid = None
+        self._back_to_own_motion()
+        self.goal.motion = self.motion
+
+    @property
+    def _switching_joint_names(self):
+        return self.actor.joint_names
+
+    def _load_motion(self, path):
+        return ReferenceMotion(path, self.actor.joint_names)
+
+    def _reference(self, motion, frame):
+        return Frame(motion.joint_pos[frame], motion.joint_vel[frame], motion.root_pos[frame], motion.root_quat[frame])
+
+    def _put_in(self, motion, frame):
+        if self.goal.aligned:
+            self.goal.continue_with(motion, frame)
+        else:
+            self.goal.motion = motion
 
     def reset_alignment(self, env_data=None):
         del env_data
@@ -136,6 +157,7 @@ class OfficialSuperMimicMotionPolicy(Policy):
 
     def get_observation(self, env_data, ctrl_data):
         del ctrl_data
+        self._switch()
         frame = self._frame()
         base_quat = _wxyz(env_data.base_quat, "base_quat")
         row = sensor_observation(
@@ -148,11 +170,13 @@ class OfficialSuperMimicMotionPolicy(Policy):
         history = self.history.push(row)
         position, quat = self.pelvis_pose(env_data, frame)
         goal = self.goal(frame, position, quat)
-        done = not self.cfg_policy.loop_motion and self.timestep >= self.motion.length
+        # With a library the last frame is held for the next request.
+        done = not self.cfg_policy.loop_motion and not self.library and self.timestep >= self.motion.length
         observation = np.concatenate((history.reshape(-1), goal)).astype(np.float32)
         return observation, {
             "motion_name": self.motion.name,
             "frame": frame,
+            "motion_index": self.motion_index,
             "CALLBACK": ["[MOTION_DONE]"] if done else [],
         }
 
