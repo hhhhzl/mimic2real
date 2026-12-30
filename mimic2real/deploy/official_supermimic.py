@@ -7,6 +7,10 @@ SuperMimic trainer (github.com/HybridRobotics/supermimic) whose actor reads:
 - ``history`` (10, 93): ten control ticks, oldest first, of the sensor observation
   ``[projected_gravity(3), gyro(3), joint_pos - default(29), joint_vel(29), last_action(29)]``
   (the trainer's ``_sensor_actor_group``). At the start every row is the first observation.
+  A policy trained to read motion capture as a sensor (observation mode
+  ``proprio_with_captured_pelvis``) has five more numbers in every row, 98 in all:
+  ``[pelvis height(1), pelvis linear velocity in its own axes(3), age(1)]``, the age being
+  the seconds since motion capture was lost (0 while it is tracked, at most 1).
 - ``goal`` (670): the reference at frames ``t, t+5, ..., t+45`` (clamped to the clip's
   last frame), laid out ``[joint_pos(29) joint_vel(29)] x 10``, then the reference
   pelvis position in the robot's pelvis frame (3 x 10), then the reference pelvis
@@ -21,7 +25,8 @@ Positions in the goal are metric and not normalized, so the robot's pelvis posit
 matters at the centimetre level: on the robot it comes from motion capture. The reference
 is moved once, at the start, onto the robot's heading and floor position (height kept).
 ``CapturedPelvis`` puts the pelvis pose together: the tilt from the IMU, the heading and the
-position from motion capture, and what to take for them while motion capture is lost.
+position from motion capture, and what to take for them while motion capture is lost. An export
+can bound the horizontal position error its goal shows (``goal_position_limit_m``).
 
 The control loop runs the network through ONNX Runtime as one call. Run op by op with
 torch, each of its ~35 operations gives up Python's GIL and waits to take it back, and in
@@ -43,6 +48,10 @@ NUM_GOAL_FRAMES = 10
 GOAL_FRAME_STRIDE = 5
 HISTORY_LENGTH = 10
 SCHEMA_SUFFIX = "official_supermimic_policy.v1"
+# The numbers in one row of the history, by the export's observation mode.
+CAPTURED_PELVIS_MODE = "proprio_with_captured_pelvis"
+OBSERVATION_WIDTHS = {"proprio": 93, CAPTURED_PELVIS_MODE: 98}
+CAPTURED_PELVIS_COLUMNS = ("height", "velocity_x", "velocity_y", "velocity_z", "age")
 # The trainer's per-term uniform noise half-widths on the sensor observation.
 SENSOR_NOISE_HALF_WIDTHS = {
     "projected_gravity": 0.05,
@@ -242,16 +251,25 @@ class CapturedPelvis:
     let go to zero over ``release`` seconds, after which the goal is that of a robot on its
     reference: the policy tracks the motion without position feedback. When capture is back, the
     error it measures comes in over ``resume`` seconds.
+
+    ``limit``: the longest horizontal error the goal shows (m); a longer one keeps its direction.
+
+    ``columns`` are the five numbers a policy that reads motion capture as a sensor has in every
+    row of its history: the height of the position above, the captured linear velocity (0 while
+    capture is lost) and the age, counted from the first tick without a valid pose.
     """
 
-    def __init__(self, release=0.2, resume=0.5, dt=0.02):
+    def __init__(self, release=0.2, resume=0.5, dt=0.02, limit=None, maximum_age=1.0):
         self.release, self.resume, self.dt = float(release), float(resume), float(dt)
+        self.limit = math.inf if limit is None else float(limit)
+        self.maximum_age = float(maximum_age)
         self.reset()
 
     def reset(self):
         self.turn = None  # heading from the IMU's frame to motion capture's, wxyz
         self.error = np.zeros(3)  # reference minus robot at the last captured position
         self.weight = 1.0  # of that error in the goal
+        self.age = 0.0  # s since capture was lost
 
     def orientation(self, imu_quat_wxyz, captured_quat_wxyz, valid):
         if valid or self.turn is None:
@@ -265,19 +283,33 @@ class CapturedPelvis:
         return quat_multiply(self.turn, imu_quat_wxyz)
 
     def position(self, captured_pos, reference_pos, valid):
-        """The position to take for the robot's, given the reference's at the same tick."""
+        """The position to take for the robot's, given the reference's at the same tick; once a tick."""
         if valid:
             self.error = reference_pos - np.asarray(captured_pos, dtype=np.float64)
             self.weight = min(1.0, self.weight + self.dt / max(self.resume, self.dt))
+            self.age = 0.0
         else:
             self.weight = max(0.0, self.weight - self.dt / max(self.release, self.dt))
-        return reference_pos - self.weight * self.error
+            self.age = min(self.maximum_age, self.age + self.dt)
+        error = self.weight * self.error
+        level = math.hypot(error[0], error[1])
+        if level > self.limit:
+            error[:2] *= self.limit / level
+        return reference_pos - error
+
+    def columns(self, position, velocity, valid):
+        """``CAPTURED_PELVIS_COLUMNS`` at this tick: ``position`` as ``position()`` returned it,
+        ``velocity`` captured, in the pelvis's own axes."""
+        velocity = np.asarray(velocity, dtype=np.float64) if valid else np.zeros(3)
+        if velocity.shape != (3,) or not np.isfinite(velocity).all():
+            raise ValueError("The pelvis's linear velocity must be a finite 3-vector")
+        return np.array([position[2], *velocity, self.age], dtype=np.float32)
 
 
 # -- the network ---------------------------------------------------------------------------
 def actor_onnx(arrays, layers, eps, layer_norm_eps):
     """The actor as an ONNX graph (opset 17) from the exported weights: inputs ``goal``
-    (batch, 670) and ``history`` (batch, 10, 93), output ``action`` (batch, 29)."""
+    (batch, 670) and ``history`` (batch, 10, 93 or 98), output ``action`` (batch, 29)."""
     import onnx
     from onnx import TensorProto, helper, numpy_helper
 
@@ -347,8 +379,17 @@ class PortableActor:
         manifest = self.manifest
         if not str(manifest.get("schema", "")).endswith(SCHEMA_SUFFIX):
             raise ValueError(f"{directory}: not an official SuperMimic policy export")
-        if manifest.get("observation_mode") != "proprio" or manifest.get("history_length") != HISTORY_LENGTH:
+        mode = manifest.get("observation_mode")
+        if mode not in OBSERVATION_WIDTHS or manifest.get("history_length") != HISTORY_LENGTH:
             raise ValueError("The policy must read ten rows of onboard sensors")
+        if manifest["observation_dimension"] != OBSERVATION_WIDTHS[mode]:
+            raise ValueError(f"A row of the policy's history must have {OBSERVATION_WIDTHS[mode]} numbers")
+        self.reads_captured_pelvis = mode == CAPTURED_PELVIS_MODE
+        # columns, maximum_age_s, release_s and resume_s, as trained; None: the policy was trained without
+        self.captured_pelvis = manifest["captured_pelvis"] if self.reads_captured_pelvis else None
+        if self.reads_captured_pelvis and tuple(self.captured_pelvis["columns"]) != CAPTURED_PELVIS_COLUMNS:
+            raise ValueError("The policy's motion-capture inputs differ from " + ", ".join(CAPTURED_PELVIS_COLUMNS))
+        self.goal_position_limit = manifest.get("goal_position_limit_m")
         if (manifest.get("goal_frames"), manifest.get("goal_frame_stride")) != (NUM_GOAL_FRAMES, GOAL_FRAME_STRIDE):
             raise ValueError("The policy's goal window differs from ten frames five apart")
         self.goal_dimension = int(manifest["task_goal_dimensions"]["motion"])
@@ -416,7 +457,7 @@ class PortableActor:
         return goal, history, single
 
     def __call__(self, goal, history):
-        """The raw action for one ``goal`` (670,) and ``history`` (10, 93), or batches of them."""
+        """The raw action for one ``goal`` (670,) and ``history`` (10, 93 or 98), or batches of them."""
         goal, history, single = self._shapes(goal, history)
         action = self.session.run(["action"], {"goal": goal, "history": history})[0]
         return action[0] if single else action

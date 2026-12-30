@@ -5,13 +5,14 @@ This class feeds it from RoboJuDo's environment data:
 
 - the sensor row from ``base_quat`` (projected gravity), ``base_ang_vel`` (pelvis gyro),
   ``dof_pos`` / ``dof_vel`` (the pipeline reorders them to the policy's joints) and the last
-  action;
+  action; for a policy that reads motion capture as a sensor also the pelvis height,
+  ``base_lin_vel`` (in the pelvis's axes) and the seconds since motion capture was lost;
 - the goal's robot pelvis pose (``CapturedPelvis``): the tilt from ``base_quat``, the heading
   from ``odom_quat`` (the orientation in the same frame as ``base_pos``) and the position from
   ``base_pos``. Without ``odom_quat`` the heading is ``base_quat``'s too. In simulation both
   come from the simulator, on the robot from motion capture: the real-robot config refuses to
   start without it. While ``odom_valid`` is False the position error goes to zero and the IMU
-  carries the heading on.
+  carries the heading on; the times are those the policy was trained with, if its export says.
 
 The reference is placed on the robot at the first tick after a reset (heading and floor
 position; heights as recorded), and once more at the first captured pose if motion capture was
@@ -75,13 +76,22 @@ class OfficialSuperMimicMotionPolicy(MotionSwitching, Policy):
         self.motion = ReferenceMotion(cfg_policy.motion_file, names)
         self.goal = MotionGoal(self.motion)
         self.history = SensorHistory()
-        self.pelvis = CapturedPelvis(cfg_policy.capture_release_s, cfg_policy.capture_resume_s, 1.0 / cfg_policy.freq)
+        trained = actor.captured_pelvis or {}
+        self.pelvis = CapturedPelvis(
+            trained.get("release_s", cfg_policy.capture_release_s),
+            trained.get("resume_s", cfg_policy.capture_resume_s),
+            1.0 / cfg_policy.freq,
+            limit=actor.goal_position_limit,
+            maximum_age=trained.get("maximum_age_s", 1.0),
+        )
         self._load_library(cfg_policy.motion_library)
         self.reset()
         logger.info(
-            "Loaded the official SuperMimic actor from %s (%s, goal %s-D) with motion %s (%s frames)",
+            "Loaded the official SuperMimic actor from %s (%s, %s numbers in a sensor row, goal %s-D) "
+            "with motion %s (%s frames)",
             cfg_policy.policy_dir,
             actor.manifest.get("origin", "?"),
+            actor.observation_dimension,
             actor.goal_dimension,
             self.motion.name,
             self.motion.length,
@@ -167,8 +177,13 @@ class OfficialSuperMimicMotionPolicy(MotionSwitching, Policy):
             np.asarray(env_data.dof_vel, dtype=np.float64),
             self.last_action,
         )
-        history = self.history.push(row)
         position, quat = self.pelvis_pose(env_data, frame)
+        if self.actor.reads_captured_pelvis:
+            if env_data.base_lin_vel is None:
+                raise RuntimeError("This policy reads the pelvis's linear velocity (base_lin_vel) from motion "
+                                   "capture; start it with --mocap-body")
+            row = np.concatenate((row, self.pelvis.columns(position, env_data.base_lin_vel, self._odometry_valid)))
+        history = self.history.push(row)
         goal = self.goal(frame, position, quat)
         # With a library the last frame is held for the next request.
         done = not self.cfg_policy.loop_motion and not self.library and self.timestep >= self.motion.length

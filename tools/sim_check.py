@@ -400,6 +400,7 @@ class Disturbances:
             self.valid_ticks += int(self.odometry.is_valid)
             env_data.base_pos = self.odometry.pos.astype(np.float32)
             env_data.odom_quat = self.odometry.quat.astype(np.float32)
+            env_data.base_lin_vel = self.odometry.lin_vel.astype(np.float32)
             env_data.odom_valid = self.odometry.is_valid
         else:
             env_data.odom_quat = truth_quat

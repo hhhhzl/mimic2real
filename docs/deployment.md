@@ -220,6 +220,13 @@ network with ONNX Runtime on the CPU as one call (about 3 ms a tick on one threa
 with torch, the robot program's busy DDS thread made it 15–140 ms). `official_supermimic_policy.py` is the
 RoboJuDo policy around it.
 
+**Policies that also read motion capture as a sensor.** An export whose manifest says
+`observation_mode: proprio_with_captured_pelvis` has five more numbers in each of the ten rows: the
+pelvis height, its linear velocity in the pelvis's axes (`base_lin_vel`), and the seconds since motion
+capture was lost (0 while it is tracked, at most 1). Its manifest also says in what time a lost
+position error is let go and comes back, as it was trained, and how long a horizontal position error
+its goal shows at most (`goal_position_limit_m`). It runs with the same config and the same command.
+
 **The policy files.** Copy the export folder (`policy_manifest.json`, `policy_weights.npz`,
 `native_policy_oracle.npz`) to `policies/official_supermimic/`, or point `--policy-dir` at it. The
 folder is not tracked. Loading checks the weights' SHA-256 against the manifest, the goal layout, and
@@ -244,7 +251,7 @@ rigid body a few degrees off does not tilt the goal.
 - Without a tracked pose for 0.2 s the policy tracks on without position feedback: the position error
   in the goal goes to zero within 0.2 s, and the gyro carries the heading. Once capture is back, the
   measured error comes in again over 0.5 s (`capture_release_s`, `capture_resume_s` of the policy
-  config). The robot drifts meanwhile, as a policy without position feedback does.
+  config; an export that says its own times keeps those). The robot drifts meanwhile, as a policy without position feedback does.
   `--mocap-stop-on-loss SECONDS` damps it after a loss that long.
 - `g1_official_supermimic_motion` is the same policy in RoboJuDo's MuJoCo simulation, where the pose
   is the simulator's.

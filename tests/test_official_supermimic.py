@@ -46,8 +46,22 @@ def _scale(name):
     return 0.25 * effort / kp
 
 
-def write_export(folder, hidden=(16, 8), latent=4, seed=0, joints=None, default=None, scale=None):
-    """A random policy export in the real format (small layers)."""
+# What the export of a policy says that reads motion capture as a sensor.
+CAPTURED = {
+    "observation_mode": "proprio_with_captured_pelvis",
+    "observation_dimension": 98,
+    "captured_pelvis": {
+        "columns": ["height", "velocity_x", "velocity_y", "velocity_z", "age"],
+        "maximum_age_s": 1.0, "release_s": 0.1, "resume_s": 0.2, "trained_with_errors": True,
+    },
+    "goal_position_limit_m": 1.0,
+}
+
+
+def write_export(folder, hidden=(16, 8), latent=4, seed=0, joints=None, default=None, scale=None, contract=None):
+    """A random policy export in the real format (small layers); ``contract``: manifest entries."""
+    contract = contract or {}
+    width = contract.get("observation_dimension", 93)
     joints = JOINTS if joints is None else list(joints)
     default = DEFAULT if default is None else [float(x) for x in default]
     scale = [_scale(n) for n in joints] if scale is None else [float(x) for x in scale]
@@ -72,12 +86,12 @@ def write_export(folder, hidden=(16, 8), latent=4, seed=0, joints=None, default=
         arrays[prefix + "._var"] = std**2
         arrays[prefix + ".count"] = np.array(100, dtype=np.int64)
 
-    normalizer("obs_normalizer", 93)
+    normalizer("obs_normalizer", width)
     normalizer("goal_normalizers.motion", 670, fixed=slice(580, 610))
     normalizer("goal_normalizers.velocity", 3)
     mlp("encoders.motion", (670, *hidden, latent))
     mlp("encoders.velocity", (3, *hidden, latent))
-    mlp("decoder", (latent + 930, *hidden, 29))
+    mlp("decoder", (latent + 10 * width, *hidden, 29))
     weights = folder / "policy_weights.npz"
     np.savez(weights, **arrays)
     manifest = {
@@ -100,6 +114,7 @@ def write_export(folder, hidden=(16, 8), latent=4, seed=0, joints=None, default=
         "goal_frame_stride": 5,
         "weights_sha256": hashlib.sha256(weights.read_bytes()).hexdigest(),
         "parameter_shapes": {k: list(v.shape) for k, v in arrays.items()},
+        **contract,
     }
     (folder / "policy_manifest.json").write_text(json.dumps(manifest))
     return folder, arrays
@@ -202,6 +217,26 @@ def test_actor_refuses_altered_weights_and_scaled_positions(export, tmp_path):
         om.PortableActor(folder)
 
 
+def test_actor_that_reads_motion_capture_as_a_sensor(tmp_path):
+    pytest.importorskip("onnx")
+    pytest.importorskip("onnxruntime")
+    folder, arrays = write_export(tmp_path / "policy", contract=CAPTURED)
+    actor = om.PortableActor(folder)
+    assert actor.reads_captured_pelvis and actor.goal_position_limit == 1.0
+    rng = np.random.default_rng(5)
+    goal, history = rng.normal(size=670), rng.normal(size=(10, 98))
+    np.testing.assert_allclose(actor(goal, history), reference_forward(arrays, goal, history, (16, 8)), atol=2e-5)
+    with pytest.raises(ValueError, match="shape"):
+        actor(goal, history[:, :93])
+    narrow, _ = write_export(tmp_path / "narrow", contract={**CAPTURED, "observation_dimension": 93})
+    with pytest.raises(ValueError, match="98 numbers"):
+        om.PortableActor(narrow)
+    columns = {**CAPTURED["captured_pelvis"], "columns": ["age", "height"]}
+    other, _ = write_export(tmp_path / "other", contract={**CAPTURED, "captured_pelvis": columns})
+    with pytest.raises(ValueError, match="motion-capture inputs"):
+        om.PortableActor(other)
+
+
 def test_sensor_row_and_history():
     tilt = np.array([math.cos(0.1), math.sin(0.1), 0, 0])  # 0.2 rad about x
     row = om.sensor_observation(tilt, np.ones(3), np.zeros(29), np.zeros(29), np.full(29, 2.0))
@@ -301,9 +336,39 @@ def test_the_position_error_is_let_go_while_capture_is_lost():
     np.testing.assert_allclose([e[0] for e in back], np.minimum(np.arange(1, 13) * 0.05, 0.5), atol=1e-9)
 
 
+def test_the_goals_position_error_is_bounded_on_the_floor():
+    pelvis = om.CapturedPelvis(limit=1.0)
+    reference = np.array([5.0, 0.0, 0.8])
+    near = np.array([4.4, 0.8, 0.7])  # exactly 1 m away on the floor
+    np.testing.assert_allclose(pelvis.position(near, reference, True), near, atol=1e-12)
+    far = reference + 3 * (near - reference)
+    np.testing.assert_allclose(pelvis.position(far, reference, True), [4.4, 0.8, 0.5], atol=1e-12)
+    np.testing.assert_allclose(om.CapturedPelvis().position(far, reference, True), far, atol=1e-12)
+
+
+def test_the_motion_capture_columns_of_a_sensor_row():
+    pelvis = om.CapturedPelvis(release=0.1, resume=0.2, dt=0.02, maximum_age=0.1)
+    robot, reference, velocity = np.array([1.0, 2.0, 0.70]), np.array([1.2, 2.0, 0.80]), [0.5, -0.1, 0.02]
+
+    def columns(valid):
+        return pelvis.columns(pelvis.position(robot, reference, valid), velocity, valid)
+
+    np.testing.assert_allclose(columns(True), [0.70, 0.5, -0.1, 0.02, 0], atol=1e-6)
+    lost = np.array([columns(False) for _ in range(7)])
+    np.testing.assert_allclose(lost[:, 0], [0.72, 0.74, 0.76, 0.78, 0.80, 0.80, 0.80], atol=1e-6)  # to the reference's
+    assert (lost[:, 1:4] == 0).all()
+    np.testing.assert_allclose(lost[:, 4], [0.02, 0.04, 0.06, 0.08, 0.1, 0.1, 0.1], atol=1e-6)
+    np.testing.assert_allclose(columns(True), [0.79, 0.5, -0.1, 0.02, 0], atol=1e-6)
+    pelvis.position(robot, reference, False)
+    pelvis.reset()
+    assert pelvis.age == 0
+    with pytest.raises(ValueError, match="finite"):
+        pelvis.columns(robot, [np.nan, 0, 0], True)
+
+
 # -- the RoboJuDo policy -------------------------------------------------------------------
-@pytest.fixture
-def policy_setup(tmp_path):
+@pytest.fixture(params=[None])
+def policy_setup(tmp_path, request):
     """The policy class, its configs and an export in the configured joint order and gains."""
     pytest.importorskip("robojudo")
     pytest.importorskip("onnxruntime")
@@ -313,11 +378,11 @@ def policy_setup(tmp_path):
     dof = configs.G1SuperMimicDoF()
     scales = configs.G1OfficialSuperMimicPolicyCfg.model_fields["action_scales"].default
     folder, arrays = write_export(tmp_path / "configured", joints=dof.joint_names, default=dof.default_pos,
-                                  scale=scales)
+                                  scale=scales, contract=request.param)
     return configs, OfficialSuperMimicMotionPolicy, folder, arrays
 
 
-def _env_data(default, position=(0.0, 0.0, 0.78), quat_xyzw=(0, 0, 0, 1), odom=None, valid=None):
+def _env_data(default, position=(0.0, 0.0, 0.78), quat_xyzw=(0, 0, 0, 1), odom=None, valid=None, velocity=None):
     from box import Box
 
     data = {
@@ -326,6 +391,7 @@ def _env_data(default, position=(0.0, 0.0, 0.78), quat_xyzw=(0, 0, 0, 1), odom=N
         "base_quat": np.asarray(quat_xyzw, dtype=np.float32),
         "base_ang_vel": np.zeros(3, dtype=np.float32),
         "base_pos": np.asarray(position, dtype=np.float32),
+        "base_lin_vel": None if velocity is None else np.asarray(velocity, dtype=np.float32),
     }
     if odom is not None:
         data["odom_quat"] = np.asarray(odom, dtype=np.float32)
@@ -395,3 +461,38 @@ def test_policy_tracks_on_without_position_feedback_while_capture_is_lost(policy
     lost = [error(stale, False) for _ in range(8)]
     np.testing.assert_allclose(lost[-1], 0, atol=1e-5)  # not the growing distance to the stale position
     assert max(np.abs(e).max() for e in lost) <= 0.11
+
+
+@pytest.mark.parametrize("policy_setup", [CAPTURED], indirect=True)
+def test_policy_reads_motion_capture_as_a_sensor(policy_setup, tmp_path):
+    configs, cls, folder, arrays = policy_setup
+    cfg = configs.G1OfficialSuperMimicPolicyCfg(policy_dir=folder, motion_file=write_motion(tmp_path / "m.npz"))
+    policy = cls(cfg)
+    assert (policy.pelvis.release, policy.pelvis.resume) == (0.1, 0.2)  # as trained, not the config's
+    velocity = (0.3, -0.2, 0.05)
+
+    def tick(position, valid=True, velocity=velocity):
+        obs, _ = policy.get_observation(
+            _env_data(policy.default_dof_pos, position=position, odom=(0, 0, 0, 1), valid=valid, velocity=velocity), {})
+        policy.post_step_callback([])
+        assert obs.shape == (980 + 670,)
+        return obs, obs[:980].reshape(10, 98)[-1, 93:], obs[980 + 580:980 + 583]
+
+    obs, columns, error = tick((3.0, 1.0, 0.75))
+    np.testing.assert_allclose(columns, [0.75, *velocity, 0], atol=1e-6)
+    np.testing.assert_allclose(error[:2], 0, atol=1e-5)
+    raw = reference_forward(arrays, obs[980:].astype(np.float64), obs[:980].reshape(10, 98).astype(np.float64),
+                            (16, 8))
+    np.testing.assert_allclose(policy.get_action(obs), raw * policy.actor.action_scale, atol=1e-4)
+    _, _, error = tick((3.0, 6.0, 0.75))  # 5 m off: the goal shows one
+    assert math.hypot(*error[:2]) == pytest.approx(1.0, abs=1e-5)
+    for k in range(6):
+        _, columns, error = tick((3.0, 6.0, 0.75), valid=False)
+        assert columns[4] == pytest.approx(0.02 * (k + 1), abs=1e-6)
+        assert (columns[1:4] == 0).all()
+    np.testing.assert_allclose(error, 0, atol=1e-5)
+    assert columns[0] == pytest.approx(policy.motion.root_pos[7, 2], abs=1e-5)
+    _, columns, _ = tick((3.0, 1.0, 0.75))
+    np.testing.assert_allclose(columns[1:], [*velocity, 0], atol=1e-6)
+    with pytest.raises(RuntimeError, match="linear velocity"):
+        tick((3.0, 1.0, 0.75), velocity=None)

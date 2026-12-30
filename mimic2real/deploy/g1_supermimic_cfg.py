@@ -156,7 +156,8 @@ class G1OfficialSuperMimicPolicyCfg(PolicyCfg):
     # where base_pos without motion capture is not the pelvis position.
     require_odometry: bool = False
     # Motion capture lost: seconds in which the last position error is let go, and in which the
-    # measured one comes in again once capture is back (official_supermimic.CapturedPelvis).
+    # measured one comes in again once capture is back (official_supermimic.CapturedPelvis). An
+    # export of a policy that was trained with losses says them itself.
     capture_release_s: float = Field(default=0.2, ge=0.0)
     capture_resume_s: float = Field(default=0.5, ge=0.0)
 
