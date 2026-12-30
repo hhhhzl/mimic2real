@@ -160,6 +160,31 @@ def address(text):
     return host or "127.0.0.1", int(port)
 
 
+def robot_state(env, policy, mode, running, now, odometry=None):
+    """What another program is told after a control tick (JSON types only). ``odometry``: a ``MocapOdometry``."""
+    state = {
+        "time": now,
+        "mode": mode,
+        "running": bool(running),
+        "motion": policy.motion.name,
+        "frame": policy._present_frame(),
+        "length": policy.motion.length,
+        "ready": policy.ready_motions() if running else [],
+        "last_request": policy.last_request,
+        "joint_pos": np.round(np.asarray(env.dof_pos, dtype=np.float64), 5).tolist(),
+        "pelvis": None,
+    }
+    if odometry is not None and odometry.world_position is not None:
+        state["pelvis"] = {
+            "position": np.round(odometry.world_position, 5).tolist(),
+            "quaternion": np.round(odometry.world_quaternion, 6).tolist(),  # wxyz
+            "velocity": np.round(odometry.world_velocity, 4).tolist(),
+            "time": odometry.estimate_time,
+            "tracked": bool(odometry.is_valid),
+        }
+    return state
+
+
 class CommandPort:
     """Requests from, and the robot's state to, another process on this computer."""
 
@@ -209,27 +234,9 @@ class CommandPort:
 
     def publish(self, env, policy, mode, running):
         """Send the robot's state after a control tick."""
-        state = {
-            "time": self.clock(),
-            "mode": mode,
-            "running": bool(running),
-            "motion": policy.motion.name,
-            "frame": policy._present_frame(),
-            "length": policy.motion.length,
-            "ready": policy.ready_motions() if running else [],
-            "last_request": self.last_refused or policy.last_request,
-            "joint_pos": np.round(np.asarray(env.dof_pos, dtype=np.float64), 5).tolist(),
-            "pelvis": None,
-        }
-        odometry = getattr(env, "mocap_odometry", None)
-        if odometry is not None and odometry.world_position is not None:
-            state["pelvis"] = {
-                "position": np.round(odometry.world_position, 5).tolist(),
-                "quaternion": np.round(odometry.world_quaternion, 6).tolist(),  # wxyz
-                "velocity": np.round(odometry.world_velocity, 4).tolist(),
-                "time": odometry.estimate_time,
-                "tracked": bool(odometry.is_valid),
-            }
+        state = robot_state(env, policy, mode, running, self.clock(), getattr(env, "mocap_odometry", None))
+        if self.last_refused is not None:
+            state["last_request"] = self.last_refused
         try:
             self.socket.sendto(json.dumps(state).encode(), self.state_to)
         except OSError:  # nobody listens: the robot goes on without them

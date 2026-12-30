@@ -158,11 +158,12 @@ class SimulatedMotive:
     frames back and delivers them together at its end."""
 
     def __init__(self, rng, *, noise, more_latency, offset_error, rotation_error_deg, occlusions, pauses, duration,
-                 turn_deg=0.0):
+                 turn_deg=0.0, companion=None):
         from mimic2real.mocap import natnet
 
         self.natnet = natnet
         self.rng = rng
+        self.companion = companion
         self.noise = noise
         self.more_latency = more_latency
         # The rigid body's true placement differs from the calibration the estimator is given.
@@ -207,7 +208,9 @@ class SimulatedMotive:
             tracked = not any(a <= self.next_capture < b for a, b in self.occlusions)
             position = pelvis_pos + quat_apply(pelvis_quat, self.true_offset) + self.rng.normal(0, self.noise, 3)
             quaternion = quat_multiply(pelvis_quat, self.true_rotation)
-            body = self.natnet.Body(BODY_ID, position, quaternion, tracked=tracked)
+            bodies = [self.natnet.Body(BODY_ID, position, quaternion, tracked=tracked)]
+            if self.companion is not None:
+                bodies.extend(self.companion.bodies(self.next_capture))
             latency = float(np.interp(self.rng.uniform(), *LATENCY)) + self.more_latency
             transmit = self.next_capture + latency
             arrival = transmit + TRANSIT
@@ -216,7 +219,7 @@ class SimulatedMotive:
                     arrival = b
             arrival = self.last_arrival = max(arrival, self.last_arrival)
             frame = self.natnet.Frame(
-                number=self.number, bodies=[body], latency=latency, exposure=self.next_capture + MOTIVE_CLOCK_AHEAD,
+                number=self.number, bodies=bodies, latency=latency, exposure=self.next_capture + MOTIVE_CLOCK_AHEAD,
                 transmit=transmit + MOTIVE_CLOCK_AHEAD, received=arrival)
             self.queue.append((arrival, frame))
             self.next_capture += 1.0 / MOCAP_RATE
@@ -225,6 +228,8 @@ class SimulatedMotive:
         frames = []
         while self.queue and self.queue[0][0] <= now + 1e-9:
             frames.append(self.queue.popleft()[1])
+            if self.companion is not None:
+                self.companion.take(frames[-1])
         return frames
 
     def lost_fraction(self, duration):
@@ -239,7 +244,7 @@ class SimulatedMotive:
 class Disturbances:
     """Replaces the environment's step and get_data to add the condition's disturbances."""
 
-    def __init__(self, env, parts, rng, *, joint_targets, duration, uses_pelvis_position):
+    def __init__(self, env, parts, rng, *, joint_targets, duration, uses_pelvis_position, companion=None):
         import mujoco
 
         from mimic2real.deploy.official_supermimic import quat_multiply
@@ -296,8 +301,10 @@ class Disturbances:
         self.imu_ids = (self._sensor("imu-pelvis-linear-acceleration"), self._sensor("imu-pelvis-angular-velocity"))
         mocap = [p for p in ("mocap_harsh", "mocap") if p in parts]
         self.motive = self.odometry = None
-        if mocap and uses_pelvis_position:
-            spec = dict(MOCAP[mocap[0]], turn_deg=turn_of(parts))
+        if companion is not None and not mocap:
+            raise ValueError("a companion program reads the motion-capture stream: add mocap to the condition")
+        if mocap and (uses_pelvis_position or companion is not None):
+            spec = dict(MOCAP[mocap[0]], turn_deg=turn_of(parts), companion=companion)
             spec["occlusions"] += tuple((1, seconds, seconds) for seconds in lost_in(parts))
             self._start_mocap(spec, duration)
         env.step = self.step
@@ -401,12 +408,18 @@ class Disturbances:
 
 
 def run_episode(config, motion, condition, seed, *, policy_dir=None, checkpoint=None, steps=None,
-                joint_targets="clamp", trace=None, library=(), inserts=()):
+                joint_targets="clamp", trace=None, library=(), inserts=(), companion=None):
     """One episode; returns the report (a dict). ``trace``: write per-tick arrays to this .npz.
 
     ``library``, ``inserts``: motions the policy can switch to, and ``(name, second)`` for each time
     one is asked for, as another program would on the robot; without ``steps`` the episode then ends
-    2 s after the last one is over."""
+    2 s after the last one is over.
+
+    ``companion``: that other program itself, run in step with the simulation (needs ``steps`` and
+    mocap in the condition). It has ``bodies(t)``, the other rigid bodies (``natnet.Body``) Motive
+    captures at ``t``; ``take(frame)``, called with every frame of the stream as it arrives; and
+    ``tick(state, env)``, called after every control tick with what ``run_robot.py`` would send it
+    (``motion_switch.robot_state``), which returns None or the motion it asks for as ``(name, id)``."""
     import mujoco_viewer
 
     mujoco_viewer.MujocoViewer = _HeadlessViewer
@@ -414,7 +427,7 @@ def run_episode(config, motion, condition, seed, *, policy_dir=None, checkpoint=
     from robojudo.config.config_manager import ConfigManager
 
     import mimic2real.deploy.g1_supermimic_cfg  # noqa: F401  (registers the configs)
-    from mimic2real.deploy.motion_switch import library_files, reference_poses
+    from mimic2real.deploy.motion_switch import library_files, reference_poses, robot_state
     from mimic2real.deploy.official_supermimic import ReferenceMotion
 
     parts = parts_of(condition)
@@ -445,11 +458,16 @@ def run_episode(config, motion, condition, seed, *, policy_dir=None, checkpoint=
     inserts = sorted((round(second * 50), name) for name, second in inserts)
     if inserts:
         length = steps or max(tick + lengths[name] for tick, name in inserts) + 100
+    elif companion is not None:
+        if not steps:
+            raise ValueError("an episode with a companion program needs steps")
+        length = steps
     else:
         length = min(motions[0].length, steps or 1500)
     uses_position = hasattr(policy, "pelvis_pose")
     disturbances = Disturbances(
-        env, parts, rng, joint_targets=joint_targets, duration=length / 50.0, uses_pelvis_position=uses_position
+        env, parts, rng, joint_targets=joint_targets, duration=length / 50.0, uses_pelvis_position=uses_position,
+        companion=companion,
     )
     feet = [env.model.body(f"{side}_ankle_roll_link").id for side in ("left", "right")]
     heights, tilts, joint_errors, pelvis_xy, shown, step_ms = [], [], [], [], [], []
@@ -468,6 +486,11 @@ def run_episode(config, motion, condition, seed, *, policy_dir=None, checkpoint=
         if getattr(policy, "last_request", None) is not before:
             asked.append({"at_s": round(step / 50.0, 2), **policy.last_request})
         step_ms.append(1000 * (time.perf_counter() - t0))
+        if companion is not None:
+            request = companion.tick(
+                robot_state(env, policy, "RL_DEFAULT", True, disturbances.time, disturbances.odometry), env)
+            if request is not None:
+                policy.request_motion(*request)
         quat = env.data.qpos[3:7]
         height = float(env.data.qpos[2])
         if not np.isfinite(env.data.qpos).all():

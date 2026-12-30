@@ -19,6 +19,8 @@ With --mocap (robojudo only) the simulator also stands in for OptiTrack Motive (
 as a rigid body, 1 mm noise, 6.7 ms latency, the rigid body 10 cm above the pelvis), the
 program reads it with --mocap-relayed, the markers are hidden for 0.3 s once during the
 run, and the summary compares the recorded pelvis estimate with the simulator's truth.
+--other-body adds another rigid body to the stream, moved along recorded paths (unitree_dds_sim.py
+--natnet-paths) started --move-at seconds after the band release.
 
 Usage: .venv-deploy/bin/python tools/check_deploy_on_dds_sim.py --stack robojudo [--run 60] [-- <run_robot.py options>]
 Logs go to outputs/sim_runs/<stack>-<time>/, and for robojudo the per-tick record to its ticks/.
@@ -175,6 +177,10 @@ def main():
     parser.add_argument("--interface", default="lo0")
     parser.add_argument("--mocap", action="store_true", help="also run motion capture as odometry (robojudo)")
     parser.add_argument("--mocap-port", type=int, default=1511, help="UDP port of the simulated Motive stream")
+    parser.add_argument("--other-body", type=Path, metavar="PATHS.npz",
+                        help="with --mocap: another rigid body in the stream and the paths it moves along")
+    parser.add_argument("--move-at", type=float, nargs="+", default=[], metavar="SECONDS",
+                        help="when each of its paths starts, after the band release")
     parser.add_argument("program_args", nargs="*", metavar="-- ...",
                         help="after --, options passed on to run_robot.py as they are (robojudo)")
     args = parser.parse_args()
@@ -182,6 +188,8 @@ def main():
         parser.error("options after -- apply to --stack robojudo")
     if args.mocap and args.stack != "robojudo":
         parser.error("--mocap applies to --stack robojudo")
+    if (args.other_body or args.move_at) and not (args.mocap and args.other_body):
+        parser.error("--move-at needs --other-body, and that needs --mocap")
     out = WORKSPACE / "outputs/sim_runs" / f"{args.stack}-{time.strftime('%Y%m%d-%H%M%S')}"
     out.mkdir(parents=True, exist_ok=True)
     stack = make_stack(args, out)
@@ -190,7 +198,8 @@ def main():
          "--duration", str(args.run + 400), "--stdin-events", "--report", str(out / "sim_report.json")]
         + (["--natnet-to", f"127.0.0.1:{args.mocap_port}", "--natnet-body-id", str(MOCAP_BODY),
             "--natnet-body-offset", *map(str, MOCAP_OFFSET), "--truth", str(out / "truth.npz")]
-           if args.mocap else []),
+           if args.mocap else [])
+        + (["--natnet-paths", str(args.other_body.resolve())] if args.other_body else []),
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
     )
     sim_lines: "queue.Queue[str]" = queue.Queue()
@@ -223,9 +232,13 @@ def main():
             press(action)
         if ok:
             end = time.monotonic() + args.run
+            moves = sorted(time.monotonic() + at for at in args.move_at)
             hide_at = time.monotonic() + min(5.0, args.run / 2) if args.mocap else None
             while time.monotonic() < end and program.poll() is None:
-                wait_for(lines, "\x00", 0.5, seen)
+                wait_for(lines, "\x00", 0.1 if moves else 0.5, seen)
+                if moves and time.monotonic() >= moves[0]:
+                    press("move")
+                    moves.pop(0)
                 if hide_at is not None and time.monotonic() >= hide_at:
                     press("mocap_off")
                     time.sleep(0.3)

@@ -313,6 +313,13 @@ on the same computer can ask for them while it runs. The run starts as always (Y
 - The record holds the motion of every tick (`ref_motion`, names in the manifest's `motion_library`);
   `compare_replay.py --motion-library` replays it.
 - Try it in simulation first: `tools/sim_check.py run ... --motion-library <folder> --insert side_left@2.0`.
+- **Try the other program too**, before the robot:
+  - in step with a simulated episode: `sim_check.run_episode(..., companion=<object>)` gives it every
+    frame of the simulated Motive and the state after every control tick, and takes its requests; it can
+    put rigid bodies of its own in the stream. Repeatable, and many episodes run side by side;
+  - as the separate process it is on the robot: `check_deploy_on_dds_sim.py --mocap --other-body <paths.npz>
+    --move-at 3 10 -- --motion-library <folder> --mocap-forward 1522`, with the program started beside it.
+    The file holds paths of one more rigid body (`MotiveStandIn` in `unitree_dds_sim.py` has the format).
 
 It works with every config here: the released checkpoint, the official actor and the four above.
 

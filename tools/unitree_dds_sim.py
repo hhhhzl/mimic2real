@@ -14,7 +14,8 @@ It stands in for the real robot on the loopback interface, so deployment code
     stands, it catches the robot when it sags (e.g. with motors passive);
   * with --natnet-to, stands in for OptiTrack Motive too: sends the pelvis rigid body as
     NatNet 4.1 frames over UDP, with capture noise, latency and dropped frames, as
-    tools/natnet_relay.py would forward them (read them with --mocap-relayed).
+    tools/natnet_relay.py would forward them (read them with --mocap-relayed). With
+    --natnet-paths the frames also carry another rigid body, moved along recorded paths.
 
 The robot model is unitree_mujoco's g1 scene_29dof.xml: a different model from the
 training scene, so a run here is also a sim-to-sim check.
@@ -25,7 +26,8 @@ Each event is <seconds>:<action>. Actions: a remote button or a combination join
 with + (R1 L1 start select R2 L2 F1 F2 A B X Y up right down left), held for 0.2 s;
 band_off / band_on; freeze_state, which stops publishing LowState for
 --freeze-seconds to exercise the controller's stale-state watchdog; mocap_off / mocap_on,
-which mark the rigid body untracked (markers hidden) and tracked again.
+which mark the rigid body untracked (markers hidden) and tracked again; move, which starts
+the next path of --natnet-paths (until then that body rests at the path's first point).
 
 With --stdin-events, actions are also read from standard input, one per line, and
 apply immediately: type them in a terminal like a remote, or drive the simulator from
@@ -68,7 +70,7 @@ DEFAULT_Q = np.array([-0.312, 0, 0, 0.669, -0.363, 0] * 2 + [0, 0, 0]
 
 def check_action(action: str) -> str:
     action = action.strip().lower()
-    if action not in ("band_off", "band_on", "freeze_state", "mocap_off", "mocap_on", "quit"):
+    if action not in ("band_off", "band_on", "freeze_state", "mocap_off", "mocap_on", "move", "quit"):
         unknown = [b for b in action.split("+") if b not in BUTTON_BIT]
         if unknown:
             raise ValueError(f"unknown remote button(s) {unknown} in {action!r}")
@@ -162,7 +164,12 @@ class MotiveStandIn:
     """The pelvis as a Motive rigid body: NatNet 4.1 frames over UDP at ``rate``, each
     position with Gaussian noise, sent ``latency`` after its capture (whole physics steps),
     a fraction ``drop`` of the frames not sent at all (their frame numbers are skipped),
-    and the server's description every two seconds."""
+    and the server's description every two seconds.
+
+    ``--natnet-paths``: an .npz with ``body_id`` (a Streaming ID), ``period`` (s), ``position``
+    [K, N, 3] and ``tracked`` [K, N]: K paths of one other rigid body in the world, sampled every
+    ``period``. ``move`` starts the next one; before it the body rests at the path's first point,
+    after it at its last. Its frames get the same noise."""
 
     CLOCK_HZ = 10_000_000  # Motive's high-resolution clock, as its description states it
 
@@ -178,11 +185,35 @@ class MotiveStandIn:
         self.noise, self.latency, self.drop = args.natnet_noise, args.natnet_latency, args.natnet_drop
         self.rng = np.random.default_rng(args.natnet_seed)
         self.tracked = True
+        self.paths = None
+        if args.natnet_paths is not None:
+            with np.load(args.natnet_paths, allow_pickle=False) as source:
+                self.paths = {k: source[k] for k in ("body_id", "period", "position", "tracked")}
+        self.path, self.path_start = 0, None  # the path shown, and when it started (s)
+        self.path_starts = []  # (path, simulated s, time.monotonic) of every start
         self.next_capture = 0.0
         self.next_info = 0.0
         self.number = 0
         self.pending = collections.deque()  # (due, packet)
         self.stats = {"captured": 0, "sent": 0, "dropped": 0, "untracked": 0}
+
+    def move(self, t):
+        """Start the next path."""
+        if self.paths is None or len(self.path_starts) == len(self.paths["position"]):
+            print("no path left to move along", flush=True)
+            return
+        self.path, self.path_start = len(self.path_starts), t
+        self.path_starts.append((self.path, round(t, 4), time.monotonic()))
+
+    def other_body(self, t):
+        """The other rigid body at ``t``."""
+        positions, tracked = self.paths["position"][self.path], self.paths["tracked"][self.path]
+        at = 0.0 if self.path_start is None else (t - self.path_start) / float(self.paths["period"])
+        at = min(max(at, 0.0), len(positions) - 1.0)
+        k = min(int(at), len(positions) - 2)
+        position = positions[k] + (at - k) * (positions[k + 1] - positions[k])
+        return self.natnet.Body(int(self.paths["body_id"]), position + self.rng.normal(0.0, self.noise, 3),
+                                np.array([1.0, 0.0, 0.0, 0.0]), tracked=bool(tracked[k]), error=0.0003)
 
     def step(self, t, position, quaternion):
         """Capture when due, then send what is due; ``position``, ``quaternion`` (wxyz): the
@@ -209,7 +240,8 @@ class MotiveStandIn:
                                         tracked=self.tracked, error=0.0003)
                 exposure = int(round(t * self.CLOCK_HZ))
                 transmit = int(round((t + self.latency) * self.CLOCK_HZ))
-                packet = self.natnet.frame_packet(self.number, [body], exposure=exposure, transmit=transmit)
+                bodies = [body] if self.paths is None else [body, self.other_body(t)]
+                packet = self.natnet.frame_packet(self.number, bodies, exposure=exposure, transmit=transmit)
                 self.pending.append((t + self.latency, packet))
         while self.pending and self.pending[0][0] <= t + 1e-9:
             self.socket.sendto(self.pending.popleft()[1], self.address)
@@ -237,7 +269,7 @@ class G1DdsSim:
         self.torso = m.body("torso_link").id
         self.pelvis = m.body("pelvis").id
         self.motive = MotiveStandIn(args) if args.natnet_to else None
-        self.truth = [] if args.truth else None  # (monotonic s, pelvis qpos[0:7], world linear velocity)
+        self.truth = [] if args.truth else None  # (monotonic s, pelvis qpos[0:7], world linear velocity, joints)
         self.imu_quat = m.sensor_adr[m.sensor("imu_quat").id]
         self.imu_gyro = m.sensor_adr[m.sensor("imu_gyro").id]
         self.imu_acc = m.sensor_adr[m.sensor("imu_acc").id]
@@ -398,6 +430,9 @@ class G1DdsSim:
                 elif action in ("mocap_off", "mocap_on"):
                     if self.motive is not None:
                         self.motive.tracked = action == "mocap_on"
+                elif action == "move":
+                    if self.motive is not None:
+                        self.motive.move(t)
                 else:
                     mask = sum(1 << BUTTON_BIT[b] for b in action.split("+"))
                     presses.append((t + PRESS_SECONDS, mask))
@@ -412,7 +447,7 @@ class G1DdsSim:
             self._band_force()
             mujoco.mj_step(m, d)
             if self.truth is not None:
-                self.truth.append((time.monotonic(), *d.qpos[:7], *d.qvel[:3]))
+                self.truth.append((time.monotonic(), *d.qpos[:7], *d.qvel[:3], *d.qpos[self.qadr]))
 
             if t >= frozen_until:
                 self._publish_state(int(round(t * 1000)), buttons)
@@ -442,7 +477,7 @@ class G1DdsSim:
         if self.truth is not None:
             truth = np.array(self.truth)
             np.savez(args.truth, monotonic_s=truth[:, 0], pelvis_pos=truth[:, 1:4], pelvis_quat_wxyz=truth[:, 4:8],
-                     pelvis_lin_vel_world=truth[:, 8:11])
+                     pelvis_lin_vel_world=truth[:, 8:11], joint_pos=truth[:, 11:])
         report = self._report(events, event_log, fell_at, heights, tilts, late_steps)
         # (wall time s, lateness ms) of steps > 20 ms late; same clock as the command gaps
         report["sim_late_steps_at"] = late_at[:50]
@@ -486,7 +521,8 @@ class G1DdsSim:
             },
             "motion_switcher_calls": self.switcher.calls if self.switcher else None,
             "natnet": None if self.motive is None else {
-                "to": f"{self.motive.address[0]}:{self.motive.address[1]}", **self.motive.stats},
+                "to": f"{self.motive.address[0]}:{self.motive.address[1]}", **self.motive.stats,
+                "path_starts": [{"path": k, "t": t, "monotonic_s": m} for k, t, m in self.motive.path_starts]},
             "sim_late_steps": late_steps,
         }
 
@@ -523,6 +559,8 @@ def main():
     motive.add_argument("--natnet-latency", type=float, default=0.0067, help="capture to sending, s")
     motive.add_argument("--natnet-drop", type=float, default=0.0, help="fraction of frames not sent")
     motive.add_argument("--natnet-seed", type=int, default=0)
+    motive.add_argument("--natnet-paths", type=Path, help="another rigid body's paths (.npz, see MotiveStandIn); the "
+                        "action move starts the next one")
     args = parser.parse_args()
 
     sim = G1DdsSim(args)
