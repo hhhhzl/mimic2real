@@ -429,6 +429,14 @@ environment.
 
 ## A robot run beside its reference and a simulated run
 
+`tools/summarize_run.py` prints one line per run, for use between runs: how far the pelvis was from the
+reference's, the tilt, the torque the joint-limit rule took from the ankles, the longest loss of motion
+capture and the rigid body's remaining turn. On the robot, for the newest record:
+
+```bash
+.venv-deploy/bin/python tools/summarize_run.py
+```
+
 `tools/compare_replay.py` puts a robot run's tick record, the motion file it played and any number
 of simulated runs (`tools/sim_check.py run --trace`) in one MuJoCo scene, each robot in its own
 colour, all at the same reference frame, and writes a video or opens a window:
