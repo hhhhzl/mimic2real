@@ -164,13 +164,15 @@ to check (wrong ID, body never tracked, no packets). If the Mac cannot reach Mot
   network pauses, its frames arrive together afterwards, all of them old: those over 0.5 s old are
   left out. The manifest counts them (`delayed`, `too_late`, `longest_network_wait_ms`), and the
   problems listed at the end tell a network pause from markers nobody saw.
-- A pose is taken only if it fits the pelvis IMU: its tilt within 15° of the IMU's
-  (`--mocap-imu-limit DEG`, 0 turns the check off) and its heading without a jump of more than 20°
-  against the IMU's. Markers that lie nearly symmetric, or one that came loose, let Motive fit the
-  rigid body upside down with "tracked" still set; on the robot this made the pelvis seem 0.2 m lower
-  for 11 s. Such poses count as lost (`against_imu` in the manifest) and the end of the run names
-  them. The cure is the markers: at least five, fixed to the hard shell, all distances different, not
-  all in one plane.
+- Every orientation is compared with the pelvis IMU's: its tilt has to be within 15° of it
+  (`--mocap-imu-limit DEG`, 0 turns the check off) and its heading must not jump by more than 20°
+  against it. Markers that lie nearly symmetric let Motive fit the rigid body upside down, "tracked"
+  still set, when it finds the body again after a hidden frame; on the robot the body's centre stayed
+  where it was, but the pelvis, 7 cm from it along the body's axes, seemed 0.15 m lower for 11 s. The
+  IMU's orientation is then taken with the last heading, and Motive's position. A pose that also jumps
+  away counts as lost. The manifest counts both (`against_imu`, `against_imu_left_out`) and the end of
+  the run names them. The cure is the markers: at least five, fixed to the hard shell, all distances
+  different, not all in one plane.
 - At the end it measures the rigid body's whole turn on the pelvis from the run's own record, prints
   it and writes `mount.json` into the record folder. Above 5° it is an error, with the
   `--mocap-mount-rotation` to pass next time.

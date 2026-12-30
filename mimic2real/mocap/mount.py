@@ -155,11 +155,21 @@ def mount_report(records):
     }
     if len(each) > 1:
         out["each_record"] = each
+    warnings = []
     if not measured:
-        out["warning"] = (
+        warnings.append(
             f"the pelvis tilted only by {max(report['tilt_spread_deg'])} deg in its livelier direction: the tilt of the "
             "mount is measured, its heading is not. Use a run with steps or a duck, or tilt the hanging robot by hand."
         )
+    counts = [record.manifest["mocap"].get("counts", {}) for record in records.values()]
+    replaced, frames = (sum(c.get(k, 0) for c in counts) for k in ("against_imu", "frames"))
+    if replaced > 0.01 * frames:
+        warnings.append(
+            f"in {replaced} of {frames} frames the rigid body was turned against the IMU and the IMU's orientation was "
+            "taken, which says nothing about the mount: measure it from another run, or with --mocap-imu-limit 0."
+        )
+    if warnings:
+        out["warning"] = " ".join(warnings)
     return out
 
 

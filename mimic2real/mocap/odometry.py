@@ -21,9 +21,13 @@ waited in the network counts as old, however recently it arrived.
 
 A tracked pose is not always a right one: markers that lie nearly symmetric, or one that moved,
 let Motive fit the rigid body upside down or turned, with "tracked" still set. So every pose is
-compared with the pelvis IMU's orientation at its capture time and left out, like an untracked
-one, when the tilt differs by more than ``imu_tilt_limit`` or the heading, relative to the IMU's,
-has jumped by more than ``imu_heading_limit`` since the last pose taken.
+compared with the pelvis IMU's orientation at its capture time. When the tilt differs by more
+than ``imu_tilt_limit`` or the heading, relative to the IMU's, has jumped by more than
+``imu_heading_limit`` since the last orientation taken, the orientation is not Motive's but the
+IMU's, turned to the heading of that last one. The position is still taken: a body turned over in
+place keeps its centre, and only the way from there to the pelvis went wrong. A pose that also
+moved further than the pelvis can, or that has nothing before it to go by, is left out like an
+untracked one.
 
 The other rigid bodies in the stream (the balls, say) are kept too: ``others`` holds each
 one's newest pose, its frame counts and its speed. With ``settings.raw_log`` every packet is
@@ -73,8 +77,8 @@ class MocapSettings:
     timeout: float = 0.2  # s since the capture of the newest tracked pose: not valid
     stop_on_loss: float | None = None  # s without a tracked pose after which the environment stops the robot
     wait: float = 5.0  # s the environment waits for the first tracked pose
-    imu_tilt_limit: float | None = 15.0  # deg between a pose's tilt and the IMU's; more: left out (None: no check)
-    imu_heading_limit: float | None = 20.0  # deg the heading may jump against the IMU's between poses taken
+    imu_tilt_limit: float | None = 15.0  # deg between a pose's tilt and the IMU's; more: the IMU's is taken (None: no check)
+    imu_heading_limit: float | None = 20.0  # deg the heading may jump against the IMU's between orientations taken
     raw_log: str | None = None  # file for every NatNet packet as received: all rigid bodies and markers
     forward_to: str | None = None  # HOST:PORT that also gets every packet: Motive or a relay sends to one program only
 
@@ -86,6 +90,7 @@ class MocapSettings:
 TOO_LATE = 0.5  # s: frames older than this on arrival are counted and left out
 WAITED = 0.05  # s: a frame that waited this long in the network counts as delayed
 IMU_NEAR = 0.05  # s: a pose is compared with the IMU only if a sample this close to its capture is kept
+MOVES = (0.03, 2.0)  # m, m/s: a pose the IMU speaks against is this near the one before it, or is left out
 OTHER_SPEED_GAP = 0.1  # s: an other body's speed only between tracked poses this close
 
 
@@ -144,13 +149,14 @@ class MocapOdometry:
         self.source = source
         self.capture_clock = CaptureClock()
         self.counts = {"frames": 0, "skipped": 0, "untracked": 0, "absent": 0, "errors": 0, "delayed": 0, "too_late": 0,
-                       "against_imu": 0}
+                       "against_imu": 0, "against_imu_left_out": 0}
         self.longest_wait = 0.0  # s the longest a frame waited in the network
         self.others: dict[int, OtherBody] = {}
         self._imu_orientations: deque = deque(maxlen=250)  # (stamp, wxyz) as received
-        self._heading = None  # rad from the IMU's heading to the captured one, at the last pose taken
+        self._heading = None  # rad from the IMU's heading to the captured one, at the last orientation taken
+        self._last_taken = None  # (capture time, position) of the rigid body's last pose taken
         self._disagreeing = False
-        self.largest_disagreement = {"tilt": 0.0, "heading": 0.0}  # deg, over the poses left out
+        self.largest_disagreement = {"tilt": 0.0, "heading": 0.0}  # deg, over the orientations not taken
         self._last_number = None
         self._latencies: list[float] = []
         self._zero = None  # (inverse yaw quaternion, floor position) of the born place
@@ -219,22 +225,35 @@ class MocapOdometry:
         if received - captured > TOO_LATE:  # a pause's backlog: only its end is worth the time it takes
             self.counts["too_late"] += 1
             return
-        if not self._agrees_with_imu(captured, body.quaternion):
+        quaternion = self._checked_orientation(captured, body.quaternion)
+        if quaternion is not body.quaternion:
             self.counts["against_imu"] += 1
-            return
-        self.estimator.add_capture(captured, received, frame.number, body.position, body.quaternion)
+            if quaternion is None or not self._could_have_moved(captured, body.position):
+                self.counts["against_imu_left_out"] += 1
+                return
+        self._last_taken = (captured, body.position)
+        self.estimator.add_capture(captured, received, frame.number, body.position, quaternion)
 
-    def _agrees_with_imu(self, captured, quaternion):
-        """Whether the rigid body's orientation fits the IMU's at the capture time (see the module
-        docstring). True when there is no IMU orientation to compare with."""
+    def _could_have_moved(self, captured, position):
+        """Whether the rigid body can have come to ``position`` from its last pose taken."""
+        if self._last_taken is None:
+            return False
+        gap = captured - self._last_taken[0]
+        near, speed = MOVES
+        return gap <= self.settings.timeout and np.linalg.norm(position - self._last_taken[1]) <= near + speed * gap
+
+    def _checked_orientation(self, captured, quaternion):
+        """The rigid body's orientation to take (see the module docstring): ``quaternion`` itself when
+        it fits the IMU's at the capture time or there is none to compare with; else the IMU's with
+        the last heading taken, or None before the first."""
         s = self.settings
         samples = list(self._imu_orientations)  # a copy: the low-state handler appends meanwhile
         if not samples:
-            return True
+            return quaternion
         k = bisect.bisect_left(samples, captured, key=lambda sample: sample[0])
         stamp, imu = min(samples[max(0, k - 1):k + 1], key=lambda sample: abs(sample[0] - captured))
         if abs(stamp - captured) > IMU_NEAR or not np.linalg.norm(imu) > 0.5:
-            return True
+            return quaternion
         pelvis = normalize(multiply(normalize(quaternion), s.mount_rotation))
         imu = multiply(normalize(imu), conjugate(np.asarray(s.imu_rotation, np.float64)))
         w, x, y, z = multiply(pelvis, conjugate(imu))
@@ -254,8 +273,13 @@ class MocapOdometry:
                 logger.info("[MocapOdometry] the rigid body's orientation agrees with the IMU's again")
             else:
                 logger.warning(f"[MocapOdometry] the rigid body's orientation is off the IMU's (tilt {tilt:.0f} deg, "
-                               f"heading jump {jump:.0f} deg): its poses are left out until it agrees again")
-        return agrees
+                               f"heading jump {jump:.0f} deg): the IMU's is taken until it agrees again")
+        if agrees:
+            return quaternion
+        if self._heading is None:
+            return None
+        turn = np.array([math.cos(0.5 * self._heading), 0.0, 0.0, math.sin(0.5 * self._heading)])
+        return multiply(multiply(turn, imu), conjugate(np.asarray(s.mount_rotation, np.float64)))
 
     def _take_other(self, b, frame, received):
         other = self.others.get(b.id)
@@ -426,8 +450,9 @@ class MocapOdometry:
             largest = self.largest_disagreement
             out.append(f"Rigid body {self.settings.body_id} was turned against the pelvis IMU in {c['against_imu']} of "
                        f"{c['frames']} frames (tilt up to {largest['tilt']:.0f} deg, heading jumps up to "
-                       f"{largest['heading']:.0f} deg), which were left out: Motive fits it the wrong way round. Is a "
-                       "marker loose, or their layout nearly symmetric?")
+                       f"{largest['heading']:.0f} deg): Motive fits it the wrong way round. The IMU's orientation was "
+                       f"taken instead, and {c['against_imu_left_out']} poses were left out. Is the markers' layout "
+                       "nearly symmetric, or one loose or hidden?")
         if self.longest_wait > self.settings.timeout:
             out.append(f"Frames waited up to {self.longest_wait:.2f} s in the network ({c['delayed']} of {c['frames']} over "
                        f"{WAITED * 1e3:.0f} ms): the pose was lost meanwhile although the markers may have been seen.")

@@ -371,24 +371,24 @@ def test_odometry_lapses_after_the_timeout_and_holds_the_last_value():
     assert not odometry.is_valid and odometry.counts["untracked"] == 20
 
 
-def test_a_rigid_body_fitted_the_wrong_way_round_is_left_out():
-    """Motive may turn a nearly symmetric rigid body over in one frame, "tracked" still set; the
-    pelvis offset then points the wrong way and the pelvis seems 0.15 m lower."""
+def test_a_rigid_body_fitted_the_wrong_way_round_takes_the_imus_orientation():
+    """Motive may turn a nearly symmetric rigid body over in one frame, "tracked" still set. Its
+    centre stays, but the pelvis offset then points the wrong way: the pelvis seems 0.15 m lower."""
     upright = yaw_quaternion(0.3)
+    place = np.array([0.0, 0.0, 0.70])
 
     def odometry_and_feed(**limits):
         source, clock = FakeSource(), Clock()
         settings = MocapSettings(body_id=4, mount_offset=(0.0, 0.0, 0.073), imu_offset=(0.0, 0.0, 0.0), **limits)
         odometry = MocapOdometry(settings, source=source, clock=clock, start=False)
 
-        def run(captured, seconds, imu=upright):
+        def run(captured, seconds, imu=upright, position=place):
             for step in range(int(seconds * 500)):
                 clock.t += 0.002
                 odometry.add_imu(clock.t, rotate(conjugate(imu), -GRAVITY), np.zeros(3), imu)
                 if step % 5 == 0:
                     run.frame += 1
-                    body = natnet.Body(4, np.array([0.0, 0.0, 0.70]), captured, tracked=True)
-                    source.frames.append(natnet.Frame(run.frame, [body]))
+                    source.frames.append(natnet.Frame(run.frame, [natnet.Body(4, position, captured, tracked=True)]))
                     odometry.poll()
             odometry.update()
 
@@ -400,24 +400,28 @@ def test_a_rigid_body_fitted_the_wrong_way_round_is_left_out():
     turned = yaw_quaternion(1.0 + np.pi / 2)
 
     odometry, run = odometry_and_feed()
+    run(over, 0.3)
+    assert not odometry.is_valid and odometry.counts["against_imu_left_out"] == 30  # no heading to go by yet
     run(right, 0.5)
     assert odometry.is_valid and odometry.world_position[2] == pytest.approx(0.773, abs=1e-3)
-    assert odometry.problems() == []
     for wrong in (over, turned):
-        before = odometry.counts["against_imu"]
-        run(wrong, 0.1)
-        assert odometry.world_position[2] == pytest.approx(0.773, abs=2e-3)  # carried on, not dropped
-        run(wrong, 0.4)
-        assert not odometry.is_valid  # a loss, as if the markers were hidden
-        assert odometry.counts["against_imu"] == before + 50 and odometry.counts["untracked"] == 0
+        run(wrong, 1.0)
+        assert odometry.is_valid and odometry.world_position[2] == pytest.approx(0.773, abs=2e-3)
+        assert yaw(odometry.world_quaternion) == pytest.approx(1.0, abs=1e-3)
         run(right, 0.1)
         assert odometry.is_valid and odometry.world_position[2] == pytest.approx(0.773, abs=2e-3)
+    assert odometry.counts["against_imu"] == 230 and odometry.counts["against_imu_left_out"] == 30
     assert any("wrong way round" in line for line in odometry.problems())
     assert odometry.largest_disagreement["tilt"] == pytest.approx(177.5, abs=0.1)
+    # turned over and somewhere else: nothing of that pose is right
+    run(over, 0.3, position=place + np.array([0.5, 0.0, 0.0]))
+    assert not odometry.is_valid and odometry.counts["against_imu_left_out"] == 60
+    np.testing.assert_allclose(odometry.world_position, [0.0, 0.0, 0.773], atol=2e-3)
+    run(right, 0.6)
     # a real tilt, which the IMU sees as well, is no disagreement
     lean = from_rotation_vector(np.array([0.0, np.radians(40.0), 0.0]))
     run(multiply(right, lean), 0.3, imu=multiply(upright, lean))
-    assert odometry.is_valid and odometry.counts["against_imu"] == 100
+    assert odometry.is_valid and odometry.counts["against_imu"] == 260
 
     unchecked, run = odometry_and_feed(imu_tilt_limit=None, imu_heading_limit=None)
     run(right, 0.5)

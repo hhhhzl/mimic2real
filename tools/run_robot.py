@@ -117,8 +117,8 @@ def parse_args():
                        help="damp the robot once the newest tracked pose is this old (0.2 s if no number is given); "
                             "without it a policy that reads the pose tracks on without position feedback")
     mocap.add_argument("--mocap-imu-limit", type=float, default=15.0, metavar="DEG",
-                       help="leave out captured poses whose tilt is further than this from the pelvis IMU's: Motive "
-                            "fits the rigid body the wrong way round (0: take every tracked pose)")
+                       help="take the pelvis IMU's orientation while the captured tilt is further than this from it: "
+                            "Motive fits the rigid body the wrong way round (0: always take Motive's)")
     parser.add_argument("--stop-hold", type=float, default=2.0,
                         help="seconds the damping command is held after a stop signal, before the program exits")
     args = parser.parse_args()
