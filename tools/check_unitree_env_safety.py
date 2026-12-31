@@ -173,6 +173,11 @@ def run_checks(args, checks: Checks):
                  bool(sent) and sent[-1]["q"][3] <= env.position_limits[3, 1] + 1e-6,
                  f"knee target sent {sent[-1]['q'][3]:.3f} rad, limit {env.position_limits[3, 1]:.3f}" if sent else "")
     rate = len(sent) / max(last_step - stamp, 1e-6)
+    asked = env.stiffness[3] * (sent[0]["q"][3] - measured[3]) if sent else np.nan  # the first, from standing still
+    checks.check("step() sends a target that asks for the joint's effort and no more",
+                 abs(asked - env.torque_limits[3]) <= 5.0,
+                 f"knee {asked:.1f} N m, effort {env.torque_limits[3]:.0f}")
+    env._cap_torque = False  # so that the target reaches the rule for the limits
     env._joint_targets = "approach"  # --joint-targets approach: beyond the limit by the room left, never past it
     env.step(out_of_range)
     last_step = time.monotonic()
@@ -183,6 +188,7 @@ def run_checks(args, checks: Checks):
                  bool(approached) and limit < approached[-1]["q"][3] <= limit + APPROACH * room + 1e-3,
                  f"knee target sent {approached[-1]['q'][3]:.3f} rad, room {room:.3f}" if approached else "")
     env._joint_targets = "clamp"
+    env._cap_torque = True
     checks.check("position commands at >= 50 Hz while stepping", rate >= 50, f"{rate:.0f} Hz")
 
     record = monitor.first("damping", last_step, timeout=1.0)

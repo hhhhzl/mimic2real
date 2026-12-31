@@ -58,6 +58,8 @@ class G1MocapRealEnvCfg(G1RealEnvCfg):
     mocap: MocapSettings | None = None
     joint_targets: Literal["clamp", "approach"] = "clamp"
     """What is done to PD targets beyond the joint limits, see mimic2real.deploy.joint_limits."""
+    cap_torque: bool = True
+    """Keep the PD law from asking for more than the joints' efforts (``dof.torque_limits``), as in training."""
 
     @model_validator(mode="after")
     def check_mocap(self):
@@ -160,6 +162,10 @@ class G1OfficialSuperMimicPolicyCfg(PolicyCfg):
     # export of a policy that was trained with losses says them itself.
     capture_release_s: float = Field(default=0.2, ge=0.0)
     capture_resume_s: float = Field(default=0.5, ge=0.0)
+    # What of the reference is put where the robot's is when the policy takes over: the midpoint of the
+    # ankles, or the pelvis (mimic2real.deploy.official_supermimic.MotionGoal).
+    place_by: Literal["feet", "pelvis"] = "feet"
+    kinematics_model: Path = G1_MODEL
 
     @property
     def policy_file(self) -> str:

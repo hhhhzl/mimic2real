@@ -81,6 +81,9 @@ def parse_args():
     parser.add_argument("--joint-targets", choices=("clamp", "approach"), default="clamp",
                         help="PD targets beyond the joint limits: cut at the limit (default), or let through as far as "
                              "the joint still has room to it (mimic2real.deploy.joint_limits)")
+    parser.add_argument("--place-by", choices=("feet", "pelvis"), default="feet",
+                        help="official SuperMimic configs: what of the reference is put where the robot's is at the start, "
+                             "the midpoint of the ankles (default) or the pelvis")
     parser.add_argument("--motion", help="reference clip instead of the config's: a .npz path, or a clip name "
                         "looked up in the folder of the config's own clip")
     switch = parser.add_argument_group("motions on request, from another program on this computer")
@@ -190,6 +193,10 @@ def load_config(args):
             raise SystemExit(f"no checkpoint at {args.checkpoint}")
         cfg.policy = cfg.policy.model_copy(update={"checkpoint": args.checkpoint.resolve()})
         logger.info(f"Using policy: {cfg.policy.checkpoint}")
+    if args.place_by != "feet":
+        if not hasattr(cfg.policy, "place_by"):
+            raise SystemExit(f"--place-by applies to the official SuperMimic configs; {args.config} places no reference")
+        cfg.policy = cfg.policy.model_copy(update={"place_by": args.place_by})
     if args.joint_targets != "clamp":
         from mimic2real.deploy.g1_supermimic_cfg import G1MocapRealEnvCfg
 

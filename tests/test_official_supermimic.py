@@ -297,6 +297,36 @@ def test_alignment_moves_the_reference_onto_the_robot(tmp_path):
     np.testing.assert_allclose(later[:2], step[:2], atol=1e-6)
 
 
+def test_the_references_ankles_go_where_the_robots_are(tmp_path):
+    configs = pytest.importorskip("mimic2real.deploy.g1_supermimic_cfg")
+    motion = om.ReferenceMotion(write_motion(tmp_path / "m.npz"), JOINTS)
+    ankles = om.AnkleMidpoint(configs.G1_MODEL, JOINTS)
+    goal = om.MotionGoal(motion, ankles)
+    # Held leaning forward by 0.1 rad: the ankles stay behind the pelvis.
+    robot_pos = np.array([0.4, -0.3, 0.75])
+    robot_quat = om.quat_multiply(_quat((0, 0, 1), 2.0), _quat((0, 1, 0), 0.1))
+    joints = np.asarray(DEFAULT) + 0.05
+    robot = robot_pos + ankles(robot_quat, joints)
+    assert np.linalg.norm((robot - robot_pos)[:2]) > 0.05
+
+    def reference_ankles(frame):
+        position, quat = goal.pelvis([frame])
+        return position[0] + ankles(quat[0], goal.motion.joint_pos[frame])
+
+    goal.align(robot_pos, robot_quat, 0, joints)
+    np.testing.assert_allclose(reference_ankles(0)[:2], robot[:2], atol=1e-6)
+    position, quat = goal.pelvis([0])
+    np.testing.assert_allclose(om.yaw_quat(quat[0]), om.yaw_quat(robot_quat), atol=1e-6)
+    assert position[0, 2] == pytest.approx(motion.root_pos[0, 2])  # heights as recorded
+    # The next motion goes on from the pelvis of this one, wherever the robot's feet are.
+    before = goal.pelvis([10])[0][0]
+    goal.continue_with(om.ReferenceMotion(write_motion(tmp_path / "n.npz", seed=2), JOINTS), 10)
+    np.testing.assert_allclose(goal.pelvis([0])[0][0][:2], before[:2], atol=1e-6)
+    # Without the joints it is the pelvis on the pelvis.
+    goal.align(robot_pos, robot_quat, 0)
+    np.testing.assert_allclose(goal.pelvis([0])[0][0][:2], robot_pos[:2], atol=1e-6)
+
+
 def _quat(axis, angle):
     return np.concatenate(([math.cos(angle / 2)], math.sin(angle / 2) * np.asarray(axis, dtype=float)))
 
@@ -400,9 +430,30 @@ def _env_data(default, position=(0.0, 0.0, 0.78), quat_xyzw=(0, 0, 0, 1), odom=N
     return Box(data)
 
 
+def test_policy_puts_the_references_ankles_on_the_robots(policy_setup, tmp_path):
+    configs, cls, folder, _ = policy_setup
+    policy = cls(configs.G1OfficialSuperMimicPolicyCfg(policy_dir=folder, motion_file=write_motion(tmp_path / "m.npz")))
+    joints = policy.default_dof_pos + 0.05
+    lean = np.array([0.0, math.sin(0.05), 0.0, math.cos(0.05)])  # xyzw, 0.1 rad forward
+
+    def gap(position, valid):
+        """From the robot's ankles' midpoint to the reference's at the frame shown, on the floor."""
+        data = _env_data(joints, position=position, quat_xyzw=lean, odom=lean, valid=valid)
+        frame = policy.get_observation(data, {})[1]["frame"]
+        policy.post_step_callback([])
+        pelvis, quat = policy.goal.pelvis([frame])
+        reference = pelvis[0] + policy.goal.ankles(quat[0], policy.motion.joint_pos[frame])
+        return (reference - np.asarray(position) - policy.goal.ankles(lean[[3, 0, 1, 2]], joints))[:2]
+
+    np.testing.assert_allclose(gap((0.2, 0.0, 0.76), False), 0, atol=1e-5)  # motion capture lost at the start
+    np.testing.assert_allclose(gap((0.5, 0.1, 0.76), True), 0, atol=1e-5)  # once more at the first captured pose
+    assert np.linalg.norm(gap((0.9, 0.1, 0.76), True)) > 0.3  # and not again
+
+
 def test_policy_observation_action_and_frame(policy_setup, tmp_path):
     configs, cls, folder, arrays = policy_setup
-    cfg = configs.G1OfficialSuperMimicPolicyCfg(policy_dir=folder, motion_file=write_motion(tmp_path / "m.npz"))
+    cfg = configs.G1OfficialSuperMimicPolicyCfg(policy_dir=folder, motion_file=write_motion(tmp_path / "m.npz"),
+                                                place_by="pelvis")
     policy = cls(cfg)
     default = policy.default_dof_pos
     obs, extras = policy.get_observation(_env_data(default), {})
@@ -437,7 +488,7 @@ def test_policy_tracks_on_without_position_feedback_while_capture_is_lost(policy
     configs, cls, folder, _ = policy_setup
     motion = write_motion(tmp_path / "m.npz")
     cfg = configs.G1OfficialSuperMimicPolicyCfg(policy_dir=folder, motion_file=motion, require_odometry=True,
-                                                capture_release_s=0.1, capture_resume_s=0.1)
+                                                capture_release_s=0.1, capture_resume_s=0.1, place_by="pelvis")
     policy = cls(cfg)
 
     def error(position, valid):
@@ -466,7 +517,8 @@ def test_policy_tracks_on_without_position_feedback_while_capture_is_lost(policy
 @pytest.mark.parametrize("policy_setup", [CAPTURED], indirect=True)
 def test_policy_reads_motion_capture_as_a_sensor(policy_setup, tmp_path):
     configs, cls, folder, arrays = policy_setup
-    cfg = configs.G1OfficialSuperMimicPolicyCfg(policy_dir=folder, motion_file=write_motion(tmp_path / "m.npz"))
+    cfg = configs.G1OfficialSuperMimicPolicyCfg(policy_dir=folder, motion_file=write_motion(tmp_path / "m.npz"),
+                                                place_by="pelvis")
     policy = cls(cfg)
     assert (policy.pelvis.release, policy.pelvis.resume) == (0.1, 0.2)  # as trained, not the config's
     velocity = (0.3, -0.2, 0.05)

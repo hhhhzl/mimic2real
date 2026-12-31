@@ -23,7 +23,7 @@ import mimic2real.deploy.g1_supermimic_cfg as configs  # noqa: E402
 from mimic2real.deploy import motion_switch  # noqa: E402
 from mimic2real.deploy import official_supermimic as om  # noqa: E402
 from mimic2real.deploy import residual_tracker as rt  # noqa: E402
-from mimic2real.deploy.joint_limits import AHEAD, APPROACH, limit_targets  # noqa: E402
+from mimic2real.deploy.joint_limits import AHEAD, APPROACH, cap_torque, limit_targets  # noqa: E402
 from mimic2real.deploy.residual_tracker_policy import ResidualTrackerMotionPolicy  # noqa: E402
 from mimic2real.upstream import WORKSPACE  # noqa: E402
 
@@ -295,6 +295,16 @@ def test_targets_beyond_a_joints_limit():
     np.testing.assert_array_equal(limit_targets("approach", inside, limits, joints, still), inside)
     with pytest.raises(ValueError, match="unknown rule"):
         limit_targets("other", targets, limits, joints, still)
+
+
+def test_targets_that_ask_for_more_than_the_effort():
+    effort, kp, kd = np.full(5, 50.0), np.array([28.5, 28.5, 28.5, 28.5, 0.0]), np.full(5, 1.8)
+    joints, speed = np.array([0.1, 0.1, -0.2, 0.0, 0.0]), np.array([0.0, 4.0, -4.0, 0.0, 0.0])
+    targets = np.array([3.0, -2.5, 2.5, 1.0, 9.0])
+    capped = cap_torque(targets, effort, kp, kd, joints, speed)
+    asked = kp * (capped - joints) - kd * speed
+    np.testing.assert_allclose(asked, [50, -50, 50, 28.5, 0], atol=1e-9)
+    np.testing.assert_array_equal(capped[3:], targets[3:])  # within the effort, and a joint without stiffness
 
 
 def test_downloaded_weights_must_be_the_ones_checked(tmp_path, monkeypatch):

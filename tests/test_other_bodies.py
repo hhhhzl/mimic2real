@@ -49,6 +49,32 @@ def test_a_companion_program_shares_the_simulated_stream(tools):
         assert frame.received > captured
 
 
+def test_the_simulated_robot_starts_from_a_given_pose(tools, tmp_path, monkeypatch):
+    mujoco_viewer = pytest.importorskip("mujoco_viewer")
+    pytest.importorskip("robojudo")
+    import sim_check
+    from robojudo.environment.mujoco_env import MujocoEnv
+
+    from mimic2real.deploy.g1_supermimic_cfg import g1_supermimic_motion
+
+    monkeypatch.setattr(mujoco_viewer, "MujocoViewer", sim_check._HeadlessViewer)
+    cfg = g1_supermimic_motion().env
+    cfg.visualize_extras = False
+    env = MujocoEnv(cfg)
+    names = list(env.joint_names)
+    pose = np.asarray(env.default_pos) + 0.02
+    lean = np.array([np.cos(0.05), 0.0, np.sin(0.05), 0.0])  # 0.1 rad forward
+    np.savez(tmp_path / "starts.npz", joint_names=names[::-1], joint_pos=pose[None, ::-1], pelvis_quat_wxyz=lean[None])
+    sim_check.stand_in(env, *sim_check.load_start(tmp_path / "starts.npz", 0, names))
+    np.testing.assert_allclose(env.dof_pos, pose, atol=1e-6)
+    np.testing.assert_allclose(env.base_quat[[3, 0, 1, 2]], lean, atol=1e-6)
+    np.testing.assert_allclose(env.base_pos[:2], 0, atol=1e-6)
+    assert not env.data.qvel.any()
+    soles = [env.data.geom_xpos[g][2] - env.model.geom_size[g][0] for g in range(env.model.ngeom)
+             if env.model.geom_contype[g] and "ankle_roll" in env.model.body(env.model.geom_bodyid[g]).name]
+    assert len(soles) == 8 and min(soles) == pytest.approx(0, abs=1e-9)
+
+
 def test_the_simulated_robots_stream_moves_a_body_along_its_paths(tools, tmp_path):
     pytest.importorskip("mujoco")
     from unitree_dds_sim import MotiveStandIn

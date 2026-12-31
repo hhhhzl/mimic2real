@@ -26,7 +26,10 @@ control are RoboJuDo's own, plus these disturbances (combined with "+"):
   hidden<S>    with mocap or mocap_harsh: the markers are hidden from before the start until S seconds
                after it, by whoever holds the robot
   ahead<X>,<Y> with mocap or mocap_harsh: the reference is placed X cm ahead and Y cm to the left of where
-               the robot stands (ahead10,-3), as when the policy takes over a robot that is held leaning
+               the robot stands (ahead10,-3)
+  strong_motors  the motors give whatever torque the PD law asks for, as the robot's do, instead of
+               the effort the policies were trained with (the ankles gave 72 N m in the second robot
+               session, 50 is their effort)
   turn<N>      with mocap or mocap_harsh: the rigid body's axes are also turned N degrees about
                the pelvis's vertical from the calibration (turn-46: a rigid body made while the
                robot hung 46 deg off the world's +x, as on the first robot session)
@@ -36,8 +39,15 @@ friction+push+mocap_harsh. Without mocap the pelvis pose (used only by policies 
 needs it) is the simulator's. Policies that do not read the pelvis position ignore mocap.
 
 PD targets beyond the joint limits are cut there, as the robot program does; ``--joint-targets`` picks
-another rule (mimic2real.deploy.joint_limits). The report counts the ticks with a target cut and those
-with a joint at its limit.
+another rule (mimic2real.deploy.joint_limits). They are also kept from asking for more than the joints'
+efforts, unless ``--no-torque-cap``. The report counts the ticks with a target cut and those with a joint
+at its limit.
+
+An episode starts from the default pose, upright, standing. ``--starts FILE`` starts it from other poses
+instead, at rest, the lower foot on the floor: a .npz with ``joint_names``, ``joint_pos`` (n, joints) and
+``pelvis_quat_wxyz`` (n, 4), such as the ticks at which the policy took over on the robot, where it hangs in
+its harness and leans. ``run`` takes row ``--start``, ``sweep`` every row. ``--place-by pelvis`` puts the
+reference's pelvis on the robot's instead of the ankles' midpoint (policies that read the pelvis position).
 
 A run counts as fallen with the training failure test (pelvis height more than 0.25 m from
 the reference, or projected-gravity z more than 0.8 from it). Drift is the horizontal
@@ -74,14 +84,14 @@ WORKSPACE = Path(__file__).resolve().parents[1]
 if str(WORKSPACE) not in sys.path:
     sys.path.insert(0, str(WORKSPACE))
 
-from mimic2real.deploy.joint_limits import RULES, limit_targets  # noqa: E402
+from mimic2real.deploy.joint_limits import RULES, cap_torque, limit_targets  # noqa: E402
 
 PRESETS = {
     "realistic": ("sensors", "latency", "gains", "mocap"),
     "harsh": ("sensors", "latency", "gains", "mass", "friction", "push", "mocap_harsh"),
 }
-PARTS = ("nominal", "sensors", "latency", "gains", "mass", "friction", "joint_friction", "push", "mocap",
-         "mocap_harsh")
+PARTS = ("nominal", "sensors", "latency", "gains", "mass", "friction", "joint_friction", "strong_motors", "push",
+         "mocap", "mocap_harsh")
 JOINT_FRICTION = {"arms": 0.3, "legs and waist": 2.0}  # N m
 MOCAP = {
     "mocap": dict(noise=0.001, more_latency=0.0, offset_error=0.01, rotation_error_deg=1.0,
@@ -126,6 +136,32 @@ def parts_of(condition):
     if unknown:
         raise ValueError(f"unknown condition parts {unknown}; known: {PARTS} and presets {tuple(PRESETS)}")
     return {p for p in parts if p != "nominal"}
+
+
+def load_start(path, row, joint_names):
+    """Row ``row`` of a ``--starts`` file: the joint positions in the order of ``joint_names`` and the pelvis's wxyz."""
+    with np.load(path) as z:
+        order = [list(z["joint_names"]).index(name) for name in joint_names]
+        return z["joint_pos"][row][order].astype(np.float64), z["pelvis_quat_wxyz"][row].astype(np.float64)
+
+
+def stand_in(env, joint_pos, pelvis_quat_wxyz):
+    """Put the simulated robot at rest in this pose, the lowest point of its feet on the floor."""
+    import mujoco
+
+    model, data = env.model, env.data
+    data.qpos[:3] = 0.0, 0.0, 1.0
+    data.qpos[3:7] = pelvis_quat_wxyz / np.linalg.norm(pelvis_quat_wxyz)
+    data.qpos[[int(model.joint(name).qposadr[0]) for name in env.joint_names]] = joint_pos
+    data.qvel[:] = 0.0
+    mujoco.mj_forward(model, data)
+    feet = {model.body(f"{side}_ankle_roll_link").id for side in ("left", "right")}
+    points = [g for g in range(model.ngeom) if model.geom_bodyid[g] in feet and model.geom_contype[g]]
+    if any(model.geom_type[g] != mujoco.mjtGeom.mjGEOM_SPHERE for g in points):
+        raise ValueError("the feet of this model do not touch the floor with spheres")
+    data.qpos[2] -= min(data.geom_xpos[g][2] - model.geom_size[g][0] for g in points)
+    mujoco.mj_forward(model, data)
+    env.reset()
 
 
 class _HeadlessViewer:
@@ -255,7 +291,8 @@ class SimulatedMotive:
 class Disturbances:
     """Replaces the environment's step and get_data to add the condition's disturbances."""
 
-    def __init__(self, env, parts, rng, *, joint_targets, duration, uses_pelvis_position, companion=None):
+    def __init__(self, env, parts, rng, *, joint_targets, duration, uses_pelvis_position, companion=None,
+                 torque_cap=True):
         import mujoco
 
         from mimic2real.deploy.official_supermimic import quat_multiply
@@ -265,6 +302,8 @@ class Disturbances:
         self.env, self.parts, self.rng = env, parts, rng
         self.model, self.data = env.model, env.data
         self.joint_targets = joint_targets
+        self.torque_cap = torque_cap
+        self.motor_limits = np.full(env.num_dofs, np.inf) if "strong_motors" in parts else env.torque_limits
         self.time = 0.0
         self.limits = np.asarray(env.position_limits, dtype=np.float64)
         self.cut_steps = 0
@@ -368,6 +407,9 @@ class Disturbances:
         env, data = self.env, self.data
         target = np.asarray(pd_target, dtype=np.float64)
         measured = env.get_data()  # with the sensors' errors, as the robot program sees the joints
+        if self.torque_cap:  # with the gains the program knows, not the motors' own
+            target = cap_torque(target, env.torque_limits, np.asarray(env.stiffness), np.asarray(env.damping),
+                                measured.dof_pos, measured.dof_vel)
         allowed = limit_targets(self.joint_targets, target, self.limits, measured.dof_pos, measured.dof_vel)
         self.steps += 1
         self.cut_steps += int(np.any(allowed != target))
@@ -381,7 +423,7 @@ class Disturbances:
             active = self.previous_target if substep < self.delay_substeps else target
             torque = (active - env.dof_pos) * self.kp - env.dof_vel * self.kd
             asked.append(torque)
-            torque = np.clip(torque, -env.torque_limits, env.torque_limits)
+            torque = np.clip(torque, -self.motor_limits, self.motor_limits)
             applied.append(torque)
             data.ctrl[:] = 0.0
             data.ctrl[env._dof_actuator_indices] = torque
@@ -434,12 +476,16 @@ class Disturbances:
 
 
 def run_episode(config, motion, condition, seed, *, policy_dir=None, checkpoint=None, steps=None,
-                joint_targets="clamp", trace=None, library=(), inserts=(), companion=None):
+                joint_targets="clamp", trace=None, library=(), inserts=(), companion=None, torque_cap=True,
+                place_by=None, start=None):
     """One episode; returns the report (a dict). ``trace``: write per-tick arrays to this .npz.
 
     ``library``, ``inserts``: motions the policy can switch to, and ``(name, second)`` for each time
     one is asked for, as another program would on the robot; without ``steps`` the episode then ends
     2 s after the last one is over.
+
+    ``start``: ``(file, row)`` of a ``--starts`` file. ``place_by``: "feet" or "pelvis", for the policies that place
+    the reference on the robot (default: the config's).
 
     ``companion``: that other program itself, run in step with the simulation (needs ``steps`` and
     mocap in the condition). It has ``bodies(t)``, the other rigid bodies (``natnet.Body``) Motive
@@ -468,6 +514,8 @@ def run_episode(config, motion, condition, seed, *, policy_dir=None, checkpoint=
         update["policy_dir"] = Path(policy_dir).resolve()
     if checkpoint is not None:
         update["checkpoint"] = Path(checkpoint).resolve()
+    if place_by is not None and "place_by" in type(cfg.policy).model_fields:
+        update["place_by"] = place_by
     cfg.policy = cfg.policy.model_copy(update=update)
     files = [f for path in library for f in library_files(path)]
     if files:
@@ -479,6 +527,8 @@ def run_episode(config, motion, condition, seed, *, policy_dir=None, checkpoint=
     pipeline = getattr(robojudo.pipeline, cfg.pipeline_type)(cfg=cfg)
     env = pipeline.env
     policy = pipeline._inner_policy()
+    if start is not None:
+        stand_in(env, *load_start(*start, list(env.joint_names)))
     motions = [ReferenceMotion(f, list(env.joint_names)) for f in (motion, *files)]
     lengths = {m.name: m.length for m in motions}
     inserts = sorted((round(second * 50), name) for name, second in inserts)
@@ -493,7 +543,7 @@ def run_episode(config, motion, condition, seed, *, policy_dir=None, checkpoint=
     uses_position = hasattr(policy, "pelvis_pose")
     disturbances = Disturbances(
         env, parts, rng, joint_targets=joint_targets, duration=length / 50.0, uses_pelvis_position=uses_position,
-        companion=companion,
+        companion=companion, torque_cap=torque_cap,
     )
     feet = [env.model.body(f"{side}_ankle_roll_link").id for side in ("left", "right")]
     heights, tilts, joint_errors, pelvis_xy, shown, step_ms = [], [], [], [], [], []
@@ -541,6 +591,11 @@ def run_episode(config, motion, condition, seed, *, policy_dir=None, checkpoint=
             traced.setdefault("joint_torque", []).append(disturbances.torque_applied)
             traced.setdefault("frame", []).append(frame)
             traced.setdefault("motion", []).append(index)
+            traced.setdefault("feet_pos", []).append(env.data.xpos[feet].copy())
+            if uses_position:  # where the goal has the reference's pelvis
+                placed_pos, placed_quat = policy.goal.pelvis([frame])
+                traced.setdefault("placed_pelvis_pos", []).append(placed_pos[0])
+                traced.setdefault("placed_pelvis_quat_wxyz", []).append(placed_quat[0])
             if disturbances.odometry is not None:
                 o = disturbances.odometry
                 traced.setdefault("odometry_pos", []).append(o.pos)
@@ -585,6 +640,9 @@ def run_episode(config, motion, condition, seed, *, policy_dir=None, checkpoint=
         "tilt_max_deg": round(max(tilts), 1),
         "pushes": disturbances.pushes,
         "joint_targets": joint_targets,
+        "torque_cap": torque_cap,
+        "place_by": getattr(cfg.policy, "place_by", None),
+        "start": None if start is None else f"{Path(start[0]).stem}:{start[1]}",
         "target_cut_fraction": round(disturbances.cut_steps / max(disturbances.steps, 1), 4),
         "joint_at_limit_fraction": round(disturbances.at_limit_steps / max(disturbances.steps, 1), 4),
         "mocap": mocap,
@@ -681,19 +739,29 @@ def sweep(args):
         name, config, *rest = spec.split(":", 2)
         policies.append((name, config, rest[0] if rest else None))
     names = [p[0] for p in policies]
+    starts = [None]
+    if args.starts is not None:
+        with np.load(args.starts) as z:
+            starts = [(str(args.starts.resolve()), row) for row in range(len(z["joint_pos"]))]
     jobs = []
     for name, config, location in policies:
         for motion in args.motion:
-            for inserts, condition, seed in itertools.product(
-                    args.insert or [()], args.condition, range(1, args.seeds + 1)):
+            for inserts, condition, seed, start in itertools.product(
+                    args.insert or [()], args.condition, range(1, args.seeds + 1), starts):
                 episode = {"config": config, "motion": str(Path(motion).resolve()), "condition": condition,
                            "seed": seed, "steps": args.steps, "joint_targets": args.joint_targets,
-                           "library": [str(f.resolve()) for f in args.motion_library], "inserts": inserts}
+                           "library": [str(f.resolve()) for f in args.motion_library], "inserts": inserts,
+                           "torque_cap": args.torque_cap, "place_by": args.place_by, "start": start}
                 if location is not None:
                     key = "policy_dir" if Path(location).is_dir() else "checkpoint"
                     episode[key] = str(Path(location).resolve())
                 label = "+".join([Path(motion).stem, *(f"{n}@{s:g}" for n, s in inserts)])
-                jobs.append({"id": f"{name}|{label}|{condition}|{seed}", "name": name,
+                row = "" if start is None else f"|start {start[1]}"
+                if args.trace_dir is not None:
+                    args.trace_dir.mkdir(parents=True, exist_ok=True)
+                    episode["trace"] = str(args.trace_dir.resolve() / re.sub(
+                        r"[^\w.,@-]+", "_", f"{name}|{label[:80]}|{condition}|{seed}{row}.npz"))
+                jobs.append({"id": f"{name}|{label}|{condition}|{seed}{row}", "name": name,
                              "episode": episode})
     episodes_file = out / "episodes.jsonl"
     done = {}
@@ -756,9 +824,16 @@ def main():
     many.add_argument("--seeds", type=int, default=3)
     many.add_argument("--steps", type=int)
     many.add_argument("--jobs", type=int, default=8)
+    many.add_argument("--trace-dir", type=Path, help="write every episode's per-tick arrays there, as run's --trace")
+    run.add_argument("--start", type=int, default=0, metavar="ROW", help="which row of --starts (default 0)")
     for command in (run, many):
         command.add_argument("--joint-targets", choices=RULES, default="clamp",
                              help="what is done to PD targets beyond the joint limits (mimic2real.deploy.joint_limits)")
+        command.add_argument("--no-torque-cap", dest="torque_cap", action="store_false",
+                             help="let PD targets ask for more torque than the joints' efforts")
+        command.add_argument("--place-by", choices=("feet", "pelvis"),
+                             help="what of the reference is put where the robot's is at the start (default: feet)")
+        command.add_argument("--starts", type=Path, metavar="FILE", help="poses to start from (see above)")
         command.add_argument("--motion-library", type=Path, nargs="+", default=[], metavar="PATH",
                              help="motions the policy can switch to (.npz files or folders), as run_robot.py's")
         command.add_argument("--insert", type=parse_inserts, metavar="NAME@SECOND[,...]",
@@ -775,7 +850,8 @@ def main():
     os.dup2(2, 1)
     report = run_episode(args.config, args.motion, args.condition, args.seed, policy_dir=args.policy_dir,
                          checkpoint=args.checkpoint, steps=args.steps, joint_targets=args.joint_targets, trace=args.trace,
-                         library=args.motion_library, inserts=args.insert or ())
+                         library=args.motion_library, inserts=args.insert or (), torque_cap=args.torque_cap,
+                         place_by=args.place_by, start=None if args.starts is None else (args.starts, args.start))
     with os.fdopen(report_fd, "w") as stream:
         stream.write(json.dumps(report, indent=2) + "\n")
 

@@ -99,3 +99,8 @@ def test_another_checkpoint_and_rule_for_the_joint_targets(tmp_path, monkeypatch
         load("-c", "g1_official_supermimic_motion_real", "--checkpoint", str(weights))
     with pytest.raises(SystemExit, match="real-robot configs"):
         load("-c", "g1_mimicnow_motion", "--joint-targets", "approach")
+    official = ("-c", "g1_official_supermimic_motion_real", "--mocap-body", "1", "--mocap-relayed")
+    assert load(*official).policy.place_by == "feet"
+    assert load(*official, "--place-by", "pelvis").policy.place_by == "pelvis"
+    with pytest.raises(SystemExit, match="places no reference"):
+        load("-c", "g1_supermimic_motion_real", "--place-by", "pelvis")

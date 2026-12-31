@@ -191,23 +191,58 @@ class ReferenceMotion:
         return np.minimum(int(frame) + offsets, self.length - 1)
 
 
-class MotionGoal:
-    """The 670-D goal for one reference, placed on the robot by ``align``."""
+class AnkleMidpoint:
+    """Where the midpoint of the two ankles is, from the pelvis: forward kinematics with MuJoCo."""
 
-    def __init__(self, motion: ReferenceMotion):
+    BODIES = ("left_ankle_roll_link", "right_ankle_roll_link")
+
+    def __init__(self, model_path, joint_names):
+        import mujoco
+
+        self.mujoco = mujoco
+        self.model = mujoco.MjModel.from_xml_path(str(model_path))
+        self.data = mujoco.MjData(self.model)
+        self.joints = np.array([self.model.joint(name).qposadr[0] for name in joint_names])
+        self.bodies = np.array([self.model.body(name).id for name in self.BODIES])
+
+    def __call__(self, root_quat_wxyz, joint_pos):
+        """(3,), in the axes of the world ``root_quat_wxyz`` is given in."""
+        self.data.qpos[:3] = 0.0
+        self.data.qpos[3:7] = root_quat_wxyz
+        self.data.qpos[self.joints] = joint_pos
+        self.mujoco.mj_kinematics(self.model, self.data)
+        return self.data.xpos[self.bodies].mean(axis=0)
+
+
+class MotionGoal:
+    """The 670-D goal for one reference, placed on the robot by ``align``.
+
+    With ``ankles`` (an ``AnkleMidpoint``) and the robot's joint positions, ``align`` puts the
+    midpoint of the reference's ankles where the robot's is; without, the pelvis on the pelvis.
+    A robot that hangs in its harness when the policy takes over leans, its pelvis up to 19 cm ahead
+    of its ankles. The pelvis on the pelvis then asks it to go on leaning like that, on its toes
+    with 30-45 N m in the ankles for as long as the motion lasts. The feet are what stays where it is.
+    """
+
+    def __init__(self, motion: ReferenceMotion, ankles: AnkleMidpoint | None = None):
         self.motion = motion
+        self.ankles = ankles
         self.heading = np.array([1.0, 0.0, 0.0, 0.0])
         self.offset = np.zeros(3)
         self.aligned = False
 
-    def align(self, robot_pos, robot_quat_wxyz, frame=0):
-        """Turn and shift the reference so its pelvis at ``frame`` has the robot's heading and
-        floor position; heights stay as recorded (both measured from the floor)."""
+    def align(self, robot_pos, robot_quat_wxyz, frame=0, joint_pos=None):
+        """Turn and shift the reference so that at ``frame`` its pelvis has the robot's heading, and its
+        ankles' midpoint (with ``joint_pos``, the robot's) or its pelvis the robot's floor position;
+        heights stay as recorded (both measured from the floor)."""
         frame = min(int(frame), self.motion.length - 1)
         self.heading = quat_multiply(yaw_quat(robot_quat_wxyz), quat_conjugate(yaw_quat(self.motion.root_quat[frame])))
-        start = self.motion.root_pos[frame] * np.array([1.0, 1.0, 0.0])
-        robot_floor = np.asarray(robot_pos, dtype=np.float64) * np.array([1.0, 1.0, 0.0])
-        self.offset = robot_floor - quat_apply(self.heading, start)
+        start, robot = self.motion.root_pos[frame], np.asarray(robot_pos, dtype=np.float64)
+        if self.ankles is not None and joint_pos is not None:
+            start = start + self.ankles(self.motion.root_quat[frame], self.motion.joint_pos[frame])
+            robot = robot + self.ankles(robot_quat_wxyz, joint_pos)
+        floor = np.array([1.0, 1.0, 0.0])
+        self.offset = robot * floor - quat_apply(self.heading, start * floor)
         self.aligned = True
 
     def continue_with(self, motion, frame):

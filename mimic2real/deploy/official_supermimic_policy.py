@@ -14,8 +14,9 @@ This class feeds it from RoboJuDo's environment data:
   start without it. While ``odom_valid`` is False the position error goes to zero and the IMU
   carries the heading on; the times are those the policy was trained with, if its export says.
 
-The reference is placed on the robot at the first tick after a reset (heading and floor
-position; heights as recorded), and once more at the first captured pose if motion capture was
+The reference is placed on the robot at the first tick after a reset (the pelvis's heading and
+the floor position of the ankles' midpoint, or of the pelvis with ``place_by="pelvis"``; heights
+as recorded), and once more at the first captured pose if motion capture was
 lost at that moment. With a motion library (``mimic2real.deploy.motion_switch``) other motions
 can be put in while it plays. The action goes out as ``a * action_scale``; the pipeline
 adds the default pose, which is the policy's ``action_offset``.
@@ -29,6 +30,7 @@ from robojudo.tools.tool_cfgs import DoFConfig
 
 from mimic2real.deploy.motion_switch import Frame, MotionSwitching
 from mimic2real.deploy.official_supermimic import (
+    AnkleMidpoint,
     CapturedPelvis,
     MotionGoal,
     PortableActor,
@@ -74,7 +76,8 @@ class OfficialSuperMimicMotionPolicy(MotionSwitching, Policy):
         super().__init__(cfg_policy, device)
         self.actor = actor
         self.motion = ReferenceMotion(cfg_policy.motion_file, names)
-        self.goal = MotionGoal(self.motion)
+        ankles = AnkleMidpoint(cfg_policy.kinematics_model, names) if cfg_policy.place_by == "feet" else None
+        self.goal = MotionGoal(self.motion, ankles)
         self.history = SensorHistory()
         trained = actor.captured_pelvis or {}
         self.pelvis = CapturedPelvis(
@@ -160,7 +163,7 @@ class OfficialSuperMimicMotionPolicy(MotionSwitching, Policy):
             self._odometry_valid = valid
         quat = self.pelvis.orientation(_wxyz(env_data.base_quat, "base_quat"), _wxyz(quat, "odom_quat"), valid)
         if not self.goal.aligned or (valid and self._aligned_while_lost):
-            self.goal.align(position, quat, frame)
+            self.goal.align(position, quat, frame, np.asarray(env_data.dof_pos, dtype=np.float64))
             self._aligned_while_lost = not valid
         reference = self.goal.pelvis([frame])[0][0]
         return self.pelvis.position(position, reference, valid), quat

@@ -46,7 +46,7 @@ from unitree_sdk2py.idl.unitree_hg.msg.dds_ import LowState_ as LowStateHG  # ty
 from unitree_sdk2py.utils.crc import CRC  # type: ignore
 from unitree_sdk2py.utils.thread import RecurrentThread  # type: ignore
 
-from mimic2real.deploy.joint_limits import limit_targets
+from mimic2real.deploy.joint_limits import cap_torque, limit_targets
 
 logger = logging.getLogger(__name__)
 
@@ -135,6 +135,7 @@ class UnitreeSdkEnv(Environment):
         self.mocap_odometry = None
         self._mocap_was_valid = None
         self._joint_targets = getattr(cfg_env, "joint_targets", "clamp")
+        self._cap_torque = getattr(cfg_env, "cap_torque", True)
         super().__init__(cfg_env=cfg_env, device=device)
 
         self.RemoteControllerHandler = None
@@ -482,9 +483,11 @@ class UnitreeSdkEnv(Environment):
             self.command_damping(self.cfg_env.unitree.shutdown_damping)
             raise FloatingPointError("UnitreeSdkEnv received a non-finite PD target; damping commands were sent")
 
-        clipped_positions = limit_targets(self._joint_targets, positions, self.position_limits,
+        wanted = cap_torque(positions, self.torque_limits, self.stiffness, self.damping,
+                            self._dof_pos, self._dof_vel) if self._cap_torque else positions
+        clipped_positions = limit_targets(self._joint_targets, wanted, self.position_limits,
                                           self._dof_pos, self._dof_vel)
-        clipped_indices = np.flatnonzero(clipped_positions != positions)
+        clipped_indices = np.flatnonzero(clipped_positions != wanted)
         now = time.monotonic()
         if len(clipped_indices) and now - self._last_clamp_log_time >= 1.0:
             details = [

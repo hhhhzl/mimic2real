@@ -257,8 +257,14 @@ its goal shows at most (`goal_position_limit_m`). It runs with the same config a
 folder is not tracked. Loading checks the weights' SHA-256 against the manifest, the goal layout, and
 that the joint order, default pose and action scales match the configured G1 gains.
 
-**The goal on the robot.** At the first tick the reference is turned and shifted so that its pelvis
-has the robot's heading and floor position. Heights stay as recorded, so `base_pos` must be the
+**The goal on the robot.** At the first tick the reference is turned to the pelvis's heading and
+shifted so that the midpoint of its ankles is where the robot's is (forward kinematics from the joints, the
+IMU's tilt and the captured pelvis). A robot in its harness leans when the policy takes over: in the
+second robot session its pelvis was 5 to 19 cm ahead of its ankles. With the pelvis put on the pelvis, as
+until then and still with `--place-by pelvis`, the reference stands that far ahead of the robot's feet, and
+the robot leaned after it with 27 to 45 N·m in the ankles for as long as it stood. From the same 17 poses in simulation the
+larger ankle torque of standing is 7 N·m by the feet and 14 by the pelvis (medians), and the feet move
+5 cm instead of 18 to get there; no run fell either way. Heights stay as recorded, so `base_pos` must be the
 pelvis height above the floor: measure the rigid body's offset from the pelvis and pass it as
 `--mocap-mount` (with the default 0, the goal sees the markers' height as the pelvis height). The
 goal takes the pelvis's position and heading from motion capture and its tilt from the IMU, so a
@@ -355,6 +361,15 @@ on the same computer can ask for them while it runs. The run starts as always (Y
 
 It works with every config here: the released checkpoint, the official actor and the four above.
 
+## PD targets that ask for more than the effort
+
+The policies were trained with every joint's torque cut at its effort: 50 N·m in the ankles. The robot's
+motors give more, up to 72 N·m in an ankle in the second robot session. The robot program therefore moves
+a target towards the joint until the PD law asks for the effort at the present position and speed
+(`mimic2real.deploy.joint_limits.cap_torque`; `cap_torque=False` in the environment's config turns it
+off). The torque can still pass the effort by a few N·m between two control ticks. The rule for the joint
+limits below is applied after it.
+
 ## PD targets beyond the joint limits
 
 A policy that sends position targets gets torque by moving the target away from the joint: 30 N·m at an
@@ -381,7 +396,9 @@ simulated Motive through this repository's own estimator, as on the robot. The s
 the rate, latency and network pauses measured on the robot, noise, a rigid body off its calibration
 and occlusions; `lost<S>` adds an occlusion of S seconds, `turn<N>` turns the rigid body's axes N
 degrees about the vertical, and `ahead<X>,<Y>` places the reference X cm ahead and Y cm to the left
-of where the robot stands, as when the policy takes over a robot that is held leaning. Each episode reports a fall
+of where the robot stands. `strong_motors` lets the motors give more than the effort, as the robot's do.
+`--starts FILE` starts the episodes from given poses instead of the default one, such as those in which the
+policy took over on the robot. Each episode reports a fall
 (the training failure test), the joint tracking error and the pelvis drift from the reference.
 `--help` lists the conditions.
 
@@ -420,7 +437,7 @@ and configs.
 |---|---|---|
 | `patches/unitree_sdk2_python-macos.patch` | `RecurrentThread` falls back to a deadline loop with sliced sleeps | the timerfd module is Linux-only, so the import fails |
 | same | CRC computed with zlib (same result) | the per-bit Python loop takes 1.1 ms per message, zlib takes 3.4 µs |
-| `mimic2real/deploy/unitree_env.py` | RoboJuDo-Plus's `UnitreeEnv` rewritten to follow `UnitreeCppEnv`: PD targets kept [within the joint limits](#pd-targets-beyond-the-joint-limits), writer thread at the control rate, passive / damping / position command modes, command watchdog, stale-state and non-finite checks, LowState CRC check, `mode_machine` from LowState, motion-switcher release | the upstream Python env lacks the four-mode pipeline API and every safety check; its clamp is commented out |
+| `mimic2real/deploy/unitree_env.py` | RoboJuDo-Plus's `UnitreeEnv` rewritten to follow `UnitreeCppEnv`: PD targets kept [within the efforts](#pd-targets-that-ask-for-more-than-the-effort) and [the joint limits](#pd-targets-beyond-the-joint-limits), writer thread at the control rate, passive / damping / position command modes, command watchdog, stale-state and non-finite checks, LowState CRC check, `mode_machine` from LowState, motion-switcher release | the upstream Python env lacks the four-mode pipeline API and every safety check; its clamp is commented out |
 | `tools/run_robot.py` | RoboJuDo-Plus's `scripts/run_pipeline.py` with sliced sleep in the main loop; `gc.freeze()` after building the pipeline; `--net-if`; `--motion`; per-tick record, `--record-dir`, `--no-record` | `time.sleep` wakes up to 25 ms late; full garbage collections paused the command writer for 20 to 70 ms |
 | `mimic2real/deploy/tick_recorder.py` | the [per-tick record](#per-tick-record); `UnitreeSdkEnv` keeps the LowState message `update()` read, update and step counters and the unclamped target of `step()` for it | the log held events only, so tracking could not be compared with simulation tick by tick |
 | `mimic2real/deploy/g1_supermimic_cfg.py` | `g1_supermimic_motion_real`: released checkpoint, four-mode remote mapping, 100 ms command and state timeouts | real-robot config for the Python env |
