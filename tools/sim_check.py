@@ -25,6 +25,8 @@ control are RoboJuDo's own, plus these disturbances (combined with "+"):
   lost<S>      with mocap or mocap_harsh: one more occlusion, S seconds long
   hidden<S>    with mocap or mocap_harsh: the markers are hidden from before the start until S seconds
                after it, by whoever holds the robot
+  ahead<X>,<Y> with mocap or mocap_harsh: the reference is placed X cm ahead and Y cm to the left of where
+               the robot stands (ahead10,-3), as when the policy takes over a robot that is held leaning
   turn<N>      with mocap or mocap_harsh: the rigid body's axes are also turned N degrees about
                the pelvis's vertical from the calibration (turn-46: a rigid body made while the
                robot hung 46 deg off the world's +x, as on the first robot session)
@@ -97,6 +99,7 @@ RIGID_BODY_OFFSET = np.array([0.0, 0.0, 0.10])  # the simulated rigid body's ori
 TURN = re.compile(r"turn-?\d+(\.\d+)?")
 LOST = re.compile(r"lost\d+(\.\d+)?")
 HIDDEN = re.compile(r"hidden\d+(\.\d+)?")
+AHEAD = re.compile(r"ahead-?\d+(\.\d+)?,-?\d+(\.\d+)?")
 BODY_ID = 1
 
 
@@ -119,7 +122,7 @@ def parts_of(condition):
     parts = []
     for name in condition.split("+"):
         parts.extend(PRESETS.get(name, (name,)))
-    unknown = [p for p in parts if p not in PARTS and not any(k.fullmatch(p) for k in (TURN, LOST, HIDDEN))]
+    unknown = [p for p in parts if p not in PARTS and not any(k.fullmatch(p) for k in (TURN, LOST, HIDDEN, AHEAD))]
     if unknown:
         raise ValueError(f"unknown condition parts {unknown}; known: {PARTS} and presets {tuple(PRESETS)}")
     return {p for p in parts if p != "nominal"}
@@ -293,6 +296,9 @@ class Disturbances:
                 arm = any(part in name for part in ("shoulder", "elbow", "wrist"))
                 dof = int(self.model.joint(name).dofadr[0])
                 self.model.dof_frictionloss[dof] = JOINT_FRICTION["arms" if arm else "legs and waist"]
+        ahead = [p[5:].split(",") for p in parts if AHEAD.fullmatch(p)]
+        self.ahead = np.array(ahead[0], dtype=np.float64) / 100.0 if ahead else None
+        self.heading_at_start = None
         self.push_times = []
         if "push" in parts:
             t = rng.uniform(2.0, 4.0)
@@ -327,7 +333,14 @@ class Disturbances:
         return self.data.sensordata[a:a + na].copy(), self.data.sensordata[g:g + ng].copy()
 
     def _pelvis(self):
-        return self.data.qpos[:3].copy(), self.data.qpos[3:7].copy()
+        pos, quat = self.data.qpos[:3].copy(), self.data.qpos[3:7].copy()
+        if self.ahead is not None:
+            if self.heading_at_start is None:
+                self.heading_at_start = _yaw(quat)
+            c, s = np.cos(self.heading_at_start), np.sin(self.heading_at_start)
+            grown = float(np.clip(self.time - 0.5, 0.0, 1.0))  # over one second, after the reference is placed
+            pos[:2] -= grown * (self.ahead[0] * np.array([c, s]) + self.ahead[1] * np.array([-s, c]))
+        return pos, quat
 
     def _start_mocap(self, spec, duration):
         from mimic2real.mocap.odometry import MocapOdometry, MocapSettings
@@ -363,10 +376,13 @@ class Disturbances:
         target = allowed
         if self.previous_target is None:
             self.previous_target = target
+        asked, applied = [], []
         for substep in range(env.sim_decimation):
             active = self.previous_target if substep < self.delay_substeps else target
             torque = (active - env.dof_pos) * self.kp - env.dof_vel * self.kd
+            asked.append(torque)
             torque = np.clip(torque, -env.torque_limits, env.torque_limits)
+            applied.append(torque)
             data.ctrl[:] = 0.0
             data.ctrl[env._dof_actuator_indices] = torque
             if self.push_times and self.time >= self.push_times[0]:
@@ -384,6 +400,7 @@ class Disturbances:
                 self.motive.capture(self.time, pos, quat)
                 self.odometry.poll()
         self.previous_target = target
+        self.torque_asked, self.torque_applied = np.mean(asked, axis=0), np.mean(applied, axis=0)
         env.update(simple=False)
 
     def get_data(self):
@@ -520,6 +537,8 @@ def run_episode(config, motion, condition, seed, *, policy_dir=None, checkpoint=
             traced.setdefault("pelvis_pos", []).append(env.data.qpos[:3].copy())
             traced.setdefault("pelvis_quat_wxyz", []).append(env.data.qpos[3:7].copy())
             traced.setdefault("joint_pos", []).append(np.asarray(env.dof_pos, dtype=np.float64).copy())
+            traced.setdefault("joint_torque_asked", []).append(disturbances.torque_asked)
+            traced.setdefault("joint_torque", []).append(disturbances.torque_applied)
             traced.setdefault("frame", []).append(frame)
             traced.setdefault("motion", []).append(index)
             if disturbances.odometry is not None:
@@ -725,8 +744,9 @@ def main():
     run.add_argument("--seed", type=int, default=1)
     run.add_argument("--steps", type=int, help="at most this many 50 Hz ticks (1500; with --insert, to its end)")
     run.add_argument("--trace", type=Path,
-                     help="write per-tick arrays to this .npz: the pelvis pose, the joint positions, the reference "
-                          "frame and the odometry (tools/compare_replay.py shows it beside a robot run)")
+                     help="write per-tick arrays to this .npz: the pelvis pose, the joint positions, the joint torques "
+                          "(what the PD law asks and what the torque limits leave of it, means over the tick), the "
+                          "reference frame and the odometry (tools/compare_replay.py shows it beside a robot run)")
     many = commands.add_parser("sweep", help="policies x motions x conditions x seeds in parallel")
     many.add_argument("--out", required=True)
     many.add_argument("--policy", action="append", required=True,

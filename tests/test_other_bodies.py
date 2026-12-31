@@ -63,7 +63,7 @@ def test_the_simulated_robots_stream_moves_a_body_along_its_paths(tools, tmp_pat
         motive = MotiveStandIn(SimpleNamespace(
             natnet_to=f"127.0.0.1:{receiver.getsockname()[1]}", natnet_rate=100.0, natnet_body_id=1,
             natnet_body_offset=(0.0, 0.0, 0.1), natnet_noise=0.0, natnet_latency=0.0, natnet_drop=0.0,
-            natnet_seed=0, natnet_paths=tmp_path / "paths.npz"))
+            natnet_seed=0, natnet_paths=tmp_path / "paths.npz", natnet_markers=None))
         assert motive.other_body(5.0).position == pytest.approx([0, 0, 0])
         motive.move(1.0)
         assert motive.other_body(1.25).position == pytest.approx([0.25, 0, 0])

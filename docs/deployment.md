@@ -379,8 +379,9 @@ simulation, headless, under named disturbances: sensor noise and bias, 15 ms lat
 extra mass, low floor friction, dry friction in the joints, pushes, and the pelvis pose from a
 simulated Motive through this repository's own estimator, as on the robot. The simulated stream has
 the rate, latency and network pauses measured on the robot, noise, a rigid body off its calibration
-and occlusions; `lost<S>` adds an occlusion of S seconds and `turn<N>` turns the rigid body's axes N
-degrees about the vertical. Each episode reports a fall
+and occlusions; `lost<S>` adds an occlusion of S seconds, `turn<N>` turns the rigid body's axes N
+degrees about the vertical, and `ahead<X>,<Y>` places the reference X cm ahead and Y cm to the left
+of where the robot stands, as when the policy takes over a robot that is held leaning. Each episode reports a fall
 (the training failure test), the joint tracking error and the pelvis drift from the reference.
 `--help` lists the conditions.
 
