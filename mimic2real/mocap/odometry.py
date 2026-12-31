@@ -75,7 +75,7 @@ class MocapSettings:
     imu_rotation: tuple = tuple(IDENTITY)  # the IMU frame in the pelvis frame (wxyz)
     position_std: float = 0.001  # m, one motion-capture position
     timeout: float = 0.2  # s since the capture of the newest tracked pose: not valid
-    stop_on_loss: float | None = None  # s without a tracked pose after which the environment stops the robot
+    stop_on_loss: float | None = None  # s a policy may run without a tracked pose before the environment stops the robot
     wait: float = 5.0  # s the environment waits for the first tracked pose
     imu_tilt_limit: float | None = 15.0  # deg between a pose's tilt and the IMU's; more: the IMU's is taken (None: no check)
     imu_heading_limit: float | None = 20.0  # deg the heading may jump against the IMU's between orientations taken
@@ -162,6 +162,7 @@ class MocapOdometry:
         self._zero = None  # (inverse yaw quaternion, floor position) of the born place
         self._valid = False
         self._lost_for = math.inf
+        self._needed_since = -math.inf  # when the policy began to need the pose; None: it does not now
         self._estimate = None
         self._pos = np.zeros(3)
         self._lin_vel = np.zeros(3)
@@ -370,6 +371,23 @@ class MocapOdometry:
     def lost_for(self):
         """Seconds from the capture of the newest tracked pose to the last ``update``."""
         return self._lost_for
+
+    def needed(self, needed):
+        """Say, once a tick, whether a policy that needs the pose runs. While none does, a loss is
+        harmless (someone holds the robot and hides the markers), and the time before one started
+        does not count towards ``stop_on_loss``. Never called: every loss counts."""
+        if not needed:
+            self._needed_since = None
+        elif self._needed_since is None:
+            self._needed_since = self.clock()
+
+    @property
+    def lost_too_long(self):
+        """Whether the pose has been missing for more than ``stop_on_loss`` while it was needed."""
+        limit = self.settings.stop_on_loss
+        if limit is None or self._needed_since is None:
+            return False
+        return min(self._lost_for, self.clock() - self._needed_since) > limit
 
     @property
     def pos(self):

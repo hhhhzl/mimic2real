@@ -114,7 +114,8 @@ def parse_args():
                             "measures it from a run; the default takes the rigid body's axes for the pelvis's, "
                             "which holds only if it was made with the robot upright and facing the world's +x")
     mocap.add_argument("--mocap-stop-on-loss", type=float, nargs="?", const=0.2, metavar="SECONDS",
-                       help="damp the robot once the newest tracked pose is this old (0.2 s if no number is given); "
+                       help="damp the robot once the policy has run this long without a tracked pose (0.2 s if no number "
+                            "is given); a loss before the policy starts does not count; "
                             "without it a policy that reads the pose tracks on without position feedback")
     mocap.add_argument("--mocap-imu-limit", type=float, default=15.0, metavar="DEG",
                        help="take the pelvis IMU's orientation while the captured tilt is further than this from it: "
@@ -429,6 +430,7 @@ def main():
         pipeline._set_default_pose_mode(True)
         logger.warning("Sim mode — holding default pose, press R to start motion")
 
+    odometry = getattr(env, "mocap_odometry", None)
     exit_reason = "the pipeline asked to exit"
     damped = False
     try:
@@ -444,6 +446,8 @@ def main():
                 recorder.begin_tick(start_wall_ns, time.monotonic_ns())
             if requests is not None:
                 requests.poll(pipeline._inner_policy(), policy_running(pipeline))
+            if odometry is not None:
+                odometry.needed(policy_running(pipeline))
             pipeline.step()
             if recorder is not None:
                 recorder.end_tick(time.time_ns(), time.monotonic_ns())

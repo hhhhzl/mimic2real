@@ -371,6 +371,32 @@ def test_odometry_lapses_after_the_timeout_and_holds_the_last_value():
     assert not odometry.is_valid and odometry.counts["untracked"] == 20
 
 
+def test_only_a_loss_while_the_policy_runs_counts_towards_the_stop():
+    source, clock = FakeSource(), Clock()
+    odometry = MocapOdometry(MocapSettings(body_id=4, stop_on_loss=5.0), source=source, clock=clock, start=False)
+    q, place = np.array([1.0, 0, 0, 0]), np.array([0.0, 0.0, 0.78])
+
+    def wait(seconds, tracked):
+        feed(odometry, source, clock, position=place, quaternion=q, velocity=np.zeros(3), seconds=seconds, tracked=tracked)
+        odometry.update()
+
+    wait(0.2, True)
+    wait(6.0, False)
+    assert odometry.lost_too_long  # nobody said whether the pose is needed: every loss counts
+    odometry.needed(False)
+    assert not odometry.lost_too_long  # held by hand, markers hidden, no policy
+    odometry.needed(True)  # started while they are still hidden: five seconds from here
+    wait(4.9, False)
+    odometry.needed(True)
+    assert not odometry.lost_too_long and not odometry.is_valid
+    wait(0.2, False)
+    assert odometry.lost_too_long
+    wait(0.2, True)
+    assert not odometry.lost_too_long and odometry.is_valid
+    wait(5.1, False)
+    assert odometry.lost_too_long  # and later losses count from the last pose
+
+
 def test_a_rigid_body_fitted_the_wrong_way_round_takes_the_imus_orientation():
     """Motive may turn a nearly symmetric rigid body over in one frame, "tracked" still set. Its
     centre stays, but the pelvis offset then points the wrong way: the pelvis seems 0.15 m lower."""

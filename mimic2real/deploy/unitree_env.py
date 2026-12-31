@@ -335,7 +335,7 @@ class UnitreeSdkEnv(Environment):
                                "base position and velocity held")
             self._mocap_was_valid = valid
         limit = odometry.settings.stop_on_loss
-        if limit is not None and odometry.lost_for > limit and self.enabled:
+        if odometry.lost_too_long and self.enabled:
             self.command_damping(self.cfg_env.unitree.shutdown_damping)
             raise RuntimeError(f"UnitreeSdkEnv lost motion capture for {odometry.lost_for:.2f} s (stop_on_loss "
                                f"{limit} s); damping commands were sent")

@@ -159,7 +159,9 @@ to check (wrong ID, body never tracked, no packets). If the Mac cannot reach Mot
   old it counts as lost: the base position and velocity keep their last values and the log says so.
   A policy that reads the pose then tracks on without position feedback
   ([below](#policies-that-read-the-pelvis-position)). `--mocap-stop-on-loss [SECONDS]` damps the
-  robot instead, once the newest pose is that old (0.2 s without a number).
+  robot instead, once the policy has run that long without a pose (0.2 s without a number). Before the
+  policy starts a loss does no harm: whoever holds the robot may hide the markers, press the start
+  and step away. The reference is then placed on the robot again when the pose is back.
 - The age counts from the camera's exposure, by Motive's own stamps, not from the arrival. When the
   network pauses, its frames arrive together afterwards, all of them old: those over 0.5 s old are
   left out. The manifest counts them (`delayed`, `too_late`, `longest_network_wait_ms`), and the

@@ -23,6 +23,8 @@ control are RoboJuDo's own, plus these disturbances (combined with "+"):
   mocap_harsh  the same with 3 mm noise, 20 ms more latency, 3 cm and 3 deg off, and the three long
                losses of that session: an occlusion of 0.7 s and network pauses of 1.8 and 4.0 s
   lost<S>      with mocap or mocap_harsh: one more occlusion, S seconds long
+  hidden<S>    with mocap or mocap_harsh: the markers are hidden from before the start until S seconds
+               after it, by whoever holds the robot
   turn<N>      with mocap or mocap_harsh: the rigid body's axes are also turned N degrees about
                the pelvis's vertical from the calibration (turn-46: a rigid body made while the
                robot hung 46 deg off the world's +x, as on the first robot session)
@@ -94,6 +96,7 @@ MOTIVE_CLOCK_AHEAD = 4321.0  # s, Motive's clock and the robot's have unrelated 
 RIGID_BODY_OFFSET = np.array([0.0, 0.0, 0.10])  # the simulated rigid body's origin in the pelvis frame (m)
 TURN = re.compile(r"turn-?\d+(\.\d+)?")
 LOST = re.compile(r"lost\d+(\.\d+)?")
+HIDDEN = re.compile(r"hidden\d+(\.\d+)?")
 BODY_ID = 1
 
 
@@ -107,11 +110,16 @@ def lost_in(parts):
     return sorted(float(p[4:]) for p in parts if LOST.fullmatch(p))
 
 
+def hidden_until(parts):
+    """Seconds of the ``hidden<S>`` part, None without one."""
+    return max((float(p[6:]) for p in parts if HIDDEN.fullmatch(p)), default=None)
+
+
 def parts_of(condition):
     parts = []
     for name in condition.split("+"):
         parts.extend(PRESETS.get(name, (name,)))
-    unknown = [p for p in parts if p not in PARTS and not TURN.fullmatch(p) and not LOST.fullmatch(p)]
+    unknown = [p for p in parts if p not in PARTS and not any(k.fullmatch(p) for k in (TURN, LOST, HIDDEN))]
     if unknown:
         raise ValueError(f"unknown condition parts {unknown}; known: {PARTS} and presets {tuple(PRESETS)}")
     return {p for p in parts if p != "nominal"}
@@ -158,7 +166,7 @@ class SimulatedMotive:
     frames back and delivers them together at its end."""
 
     def __init__(self, rng, *, noise, more_latency, offset_error, rotation_error_deg, occlusions, pauses, duration,
-                 turn_deg=0.0, companion=None):
+                 turn_deg=0.0, hidden=None, companion=None):
         from mimic2real.mocap import natnet
 
         self.natnet = natnet
@@ -175,7 +183,7 @@ class SimulatedMotive:
             from mimic2real.deploy.official_supermimic import quat_multiply
 
             self.true_rotation = quat_multiply(_axis_angle_quat((0.0, 0.0, 1.0), np.radians(turn_deg)), self.true_rotation)
-        self.occlusions = []
+        self.occlusions = [] if hidden is None else [(-0.25, hidden)]
         for count, shortest, longest in occlusions:
             for _ in range(count):
                 length = rng.uniform(shortest, longest)
@@ -304,7 +312,7 @@ class Disturbances:
         if companion is not None and not mocap:
             raise ValueError("a companion program reads the motion-capture stream: add mocap to the condition")
         if mocap and (uses_pelvis_position or companion is not None):
-            spec = dict(MOCAP[mocap[0]], turn_deg=turn_of(parts), companion=companion)
+            spec = dict(MOCAP[mocap[0]], turn_deg=turn_of(parts), hidden=hidden_until(parts), companion=companion)
             spec["occlusions"] += tuple((1, seconds, seconds) for seconds in lost_in(parts))
             self._start_mocap(spec, duration)
         env.step = self.step
