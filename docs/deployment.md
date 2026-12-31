@@ -175,6 +175,20 @@ to check (wrong ID, body never tracked, no packets). If the Mac cannot reach Mot
   away counts as lost. The manifest counts both (`against_imu`, `against_imu_left_out`) and the end of
   the run names them. The cure is the markers: at least five, fixed to the hard shell, all distances
   different, not all in one plane.
+- **Single markers behind Motive.** Motive stops tracking a rigid body when its markers do not fit the
+  shape it was made with; one hidden marker and a reflection beside another are enough. With
+  `--mocap-markers FILE` the pose of such frames is solved from the single markers and the IMU, as long as
+  three of them fit within 8 mm. A pose Motive tracks is always taken from Motive. The stream needs
+  Motive's Labeled Markers and Unlabeled Markers switched on. The file comes from one or more runs with
+  the same rigid body; a spot that wanders, as a reflection does, stays out of it:
+
+  ```bash
+  python tools/mocap_marker_model.py outputs/robot_logs/<run>/natnet.raw --body 84 --output data/g1_markers.json
+  ```
+
+  Twice a second the program compares its own solution with Motive's and uses it only while they agree
+  (15 mm, 8 deg), so the file of an older rigid body does nothing; the report at the end of the run then
+  says so. With all markers hidden, `--mocap-stop-on-loss` damps the robot as before.
 - At the end it measures the rigid body's whole turn on the pelvis from the run's own record, prints
   it and writes `mount.json` into the record folder. Above 5° it is an error, with the
   `--mocap-mount-rotation` to pass next time.

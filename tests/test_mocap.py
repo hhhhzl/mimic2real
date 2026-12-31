@@ -12,6 +12,7 @@ import pytest
 
 from mimic2real.mocap import natnet
 from mimic2real.mocap.capture_clock import CaptureClock
+from mimic2real.mocap.markers import MarkerModel, model_from_frames
 from mimic2real.mocap.mount import correction_from_gravity, mount_report, tilt_difference_deg
 from mimic2real.mocap.odometry import MocapOdometry, MocapSettings
 from mimic2real.mocap.pelvis import PelvisEstimator, PelvisSettings
@@ -51,6 +52,10 @@ def test_a_frame_round_trips_with_its_latency():
     unknown = natnet.parse(packet)  # clock unknown until the server describes itself
     assert unknown.latency == 0.0 and np.isnan(unknown.exposure) and np.isnan(unknown.transmit)
 
+    np.testing.assert_allclose(frame.points, [[3.0, 0.0, 1.5]], atol=1e-6)
+    unexposed = natnet.parse(natnet.frame_packet(43, bodies, exposure=0, transmit=68000), frequency=10_000_000)
+    assert unexposed.transmit == pytest.approx(0.0068) and np.isnan(unexposed.exposure) and unexposed.latency == 0.0
+
     info = natnet.parse_server_info(natnet.server_info_packet(10_000_000))
     assert info.frequency == 10_000_000 and info.supported and not info.multicast
     assert natnet.parse_server_info(packet) is None and natnet.parse(natnet.server_info_packet(1)) is None
@@ -68,7 +73,7 @@ def test_a_relayed_stream_arrives_over_udp():
             sender.sendto(natnet.server_info_packet(1_000_000), ("127.0.0.1", port))
             for n in (1, 2, 4):
                 body = natnet.Body(3, np.array([0.1 * n, 0.0, 0.8]), np.array([1.0, 0, 0, 0]))
-                sender.sendto(natnet.frame_packet(n, [body], exposure=0, transmit=5000), ("127.0.0.1", port))
+                sender.sendto(natnet.frame_packet(n, [body], exposure=1000, transmit=6000), ("127.0.0.1", port))
         frames = []
         deadline = time.monotonic() + 2.0
         while len(frames) < 3 and time.monotonic() < deadline:
@@ -135,6 +140,18 @@ def test_the_capture_clock_follows_drift_and_a_restarted_server():
     assert restarted == pytest.approx(101.0, abs=1e-3) and clock.waited == 0.0
     # A source without stamps says how old the frame is, or nothing.
     assert CaptureClock().captured(natnet.Frame(1, latency=0.01), 7.0) == pytest.approx(6.99)
+
+
+def test_a_frame_without_its_exposure_is_as_old_as_the_others():
+    """Motive leaves the exposure out for a second or two at a time; those frames are not hours old."""
+    clock = CaptureClock()
+    for n in range(300):
+        captured = n / 120
+        frame = stamped(n, captured)
+        if n >= 150:
+            frame.exposure, frame.latency = float("nan"), 0.0
+        assert clock.captured(frame, captured + 0.027) == pytest.approx(captured, abs=1e-3)
+    assert clock.waited < 1e-3
 
 
 # -- the pelvis estimate -------------------------------------------------------------
@@ -453,6 +470,109 @@ def test_a_rigid_body_fitted_the_wrong_way_round_takes_the_imus_orientation():
     run(right, 0.5)
     run(over, 0.5)
     assert unchecked.is_valid and unchecked.world_position[2] < 0.65
+
+
+MARKERS = np.array([[0.091, 0.0, -0.005], [0.077, 0.051, 0.001], [0.078, -0.056, 0.001], [-0.071, 0.050, 0.012],
+                    [-0.074, -0.001, 0.0]])
+
+
+def marker_run(tmp_path, model=MARKERS, **limits):
+    """An odometry with the marker fallback and a pelvis that walks, turns and leans: ``run(seconds,
+    tracked, seen, pulled)`` shows the markers ``seen``, with ``pulled`` (marker -> metres) moved aside
+    by a reflection, and gives the largest errors (m, rad) of the estimate over that time."""
+    path = tmp_path / "markers.json"
+    MarkerModel(np.asarray(model)).save(path)
+    source, clock = FakeSource(), Clock()
+    mount = normalize([0.9994, 0.0057, 0.0318, -0.0099])
+    odometry = MocapOdometry(MocapSettings(body_id=4, mount_offset=(0.005, -0.001, 0.074), mount_rotation=tuple(mount),
+                                           imu_offset=(0.0, 0.0, 0.0), markers=str(path), **limits),
+                             source=source, clock=clock, start=False)
+    rng, start = np.random.default_rng(0), clock.t
+    room = np.array([[3.0, 2.0, 2.7], [-1.0, 4.0, 2.7], [0.5, -2.0, 2.7]])
+
+    def pelvis(t):
+        t = t - start
+        lean = from_rotation_vector(np.radians([4 * np.sin(5 * t), 8 * np.sin(3 * t), 0.0]))
+        return (np.array([0.4 * t, 0.25 * np.sin(2 * t), 0.75 + 0.02 * np.sin(9 * t)]),
+                multiply(yaw_quaternion(1.0 + 0.3 * np.sin(t)), lean))
+
+    def run(seconds, tracked=True, seen=range(5), pulled=None):
+        worst = [0.0, 0.0]
+        for step in range(int(seconds * 500)):
+            clock.t += 0.002
+            position, quaternion = pelvis(clock.t)
+            imu = multiply(yaw_quaternion(-0.7), quaternion)  # its heading is its own
+            odometry.add_imu(clock.t, rotate(conjugate(quaternion), -GRAVITY), np.zeros(3), imu)
+            if step % 4 == 0:
+                run.frame += 1
+                turned = multiply(quaternion, conjugate(mount))
+                place = position - rotate(turned, (0.005, -0.001, 0.074))
+                points = [place + rotate(turned, MARKERS[k] + (pulled or {}).get(k, 0.0)) + rng.normal(0, 3e-4, 3) for k in seen]
+                frame = natnet.Frame(run.frame, [natnet.Body(4, place, turned, tracked=tracked)])
+                frame.points = np.array([*points, *room])
+                source.frames.append(frame)
+                odometry.poll()
+            if step % 10 == 0:
+                odometry.update()
+                if odometry.is_valid:
+                    q = multiply(odometry.world_quaternion, conjugate(quaternion))
+                    worst = [max(worst[0], np.linalg.norm(odometry.world_position - position)), max(worst[1], abs(yaw(q)))]
+        return worst
+
+    run.frame = 0
+    return odometry, run
+
+
+def test_the_single_markers_stand_in_when_motive_does_not_track_the_body(tmp_path):
+    odometry, run = marker_run(tmp_path)
+    run(3.0)
+    assert odometry.fallback.ready and odometry.counts["from_markers"] == 0  # Motive's poses are taken while it tracks
+    # as on the robot: one marker pulled aside by a reflection, and Motive gives the body up
+    worst = run(6.0, tracked=False, pulled={4: np.array([-0.016, -0.003, 0.004])})
+    assert odometry.is_valid and worst[0] < 0.015 and worst[1] < np.radians(3.0)
+    assert odometry.counts["from_markers"] == odometry.counts["untracked"] == 750
+    assert run(3.0, tracked=False, seen=(0, 2, 3))[0] < 0.015 and odometry.is_valid  # hands over two of them
+    # with two markers there is nothing to check a pose with
+    run(1.0, tracked=False, seen=(0, 2))
+    assert not odometry.is_valid
+    run(1.0, tracked=False, seen=())
+    # in view again, it is found again, without Motive
+    run(0.5, tracked=False)
+    assert odometry.is_valid and run(1.0, tracked=False)[0] < 0.015
+    run(1.0)
+    assert odometry.is_valid and any("single markers" in line for line in odometry.problems())
+    assert odometry.describe()["markers"]["ready"]
+
+
+def test_a_marker_model_that_does_not_fit_the_rigid_body_is_not_used(tmp_path):
+    odometry, run = marker_run(tmp_path, model=MARKERS + np.array([0.0, 0.03, 0.0]))  # made again, its pivot elsewhere
+    run(4.0)
+    assert not odometry.fallback.ready
+    run(1.0, tracked=False)
+    assert not odometry.is_valid and odometry.counts["from_markers"] == 0
+    assert any("does not fit" in line for line in odometry.problems())
+
+
+def test_a_reflection_beside_a_marker_stays_out_of_the_marker_model():
+    """The rigid body was made with a reflection in place of its sixth marker, and Motive's label
+    jumps between the two; the reflection wanders."""
+    rng, frames = np.random.default_rng(1), []
+    real, ghost = np.array([-0.075, -0.045, -0.018]), np.array([-0.100, -0.045, -0.006])
+    for n in range(1500):
+        q = multiply(yaw_quaternion(0.001 * n), from_rotation_vector(np.radians([5 * np.sin(n / 40), 6 * np.sin(n / 60), 0.0])))
+        place = np.array([0.001 * n, 0.0, 0.7])
+        sixth = real if n % 3 else ghost + rng.normal(0, 0.006, 3)
+        inside = np.array([*MARKERS, sixth])
+        frame = natnet.Frame(n, [natnet.Body(84, place, q, error=0.002)])
+        frame.points = np.array([place + rotate(q, p) + rng.normal(0, 2e-4, 3) for p in inside] + [[3.0, 2.0, 2.7]])
+        frame.labels = np.array([(84 << 16) + k + 1 for k in range(6)] + [50001])
+        frames.append(frame)
+    points = model_from_frames(frames, 84).points
+    for marker in MARKERS:
+        assert np.linalg.norm(points - marker, axis=1).min() < 1e-3
+    assert np.linalg.norm(points - ghost, axis=1).min() > 0.015
+    with pytest.raises(ValueError, match="Labeled Markers"):
+        model_from_frames(frames, 5)
 
 
 def test_a_network_pause_is_a_loss_and_its_old_frames_do_not_move_the_estimate():

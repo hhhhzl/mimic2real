@@ -28,7 +28,8 @@ band_off / band_on; freeze_state, which stops publishing LowState for
 --freeze-seconds to exercise the controller's stale-state watchdog; mocap_off / mocap_on,
 which mark the rigid body untracked (markers hidden) and tracked again; mocap_over, which turns it
 upside down with "tracked" still set, as Motive does with markers that lie nearly symmetric, until
-mocap_on; move, which starts
+mocap_on; mocap_unfit, which marks it untracked with its markers still in view (--natnet-markers), as
+Motive does when one of them lies beside a reflection, until mocap_on; move, which starts
 the next path of --natnet-paths (until then that body rests at the path's first point).
 
 With --stdin-events, actions are also read from standard input, one per line, and
@@ -72,7 +73,7 @@ DEFAULT_Q = np.array([-0.312, 0, 0, 0.669, -0.363, 0] * 2 + [0, 0, 0]
 
 def check_action(action: str) -> str:
     action = action.strip().lower()
-    if action not in ("band_off", "band_on", "freeze_state", "mocap_off", "mocap_on", "mocap_over", "move", "quit"):
+    if action not in ("band_off", "band_on", "freeze_state", "mocap_off", "mocap_on", "mocap_over", "mocap_unfit", "move", "quit"):
         unknown = [b for b in action.split("+") if b not in BUTTON_BIT]
         if unknown:
             raise ValueError(f"unknown remote button(s) {unknown} in {action!r}")
@@ -188,6 +189,12 @@ class MotiveStandIn:
         self.rng = np.random.default_rng(args.natnet_seed)
         self.tracked = True
         self.over = False  # fitted upside down
+        self.unfit = False  # untracked although its markers are in view
+        self.markers = None
+        if args.natnet_markers is not None:
+            from mimic2real.mocap.markers import MarkerModel
+
+            self.markers = MarkerModel.load(args.natnet_markers).points
         self.paths = None
         if args.natnet_paths is not None:
             with np.load(args.natnet_paths, allow_pickle=False) as source:
@@ -238,13 +245,16 @@ class MotiveStandIn:
             if self.drop and self.rng.random() < self.drop:
                 self.stats["dropped"] += 1
             else:
-                self.stats["untracked"] += not self.tracked
+                tracked = self.tracked and not self.unfit
+                self.stats["untracked"] += not tracked
                 body = self.natnet.Body(self.body_id, body_position, np.array([-x, w, z, -y] if self.over else quaternion, float),
-                                        tracked=self.tracked, error=0.0003)
+                                        tracked=tracked, error=0.0003)
+                markers = () if self.markers is None or not self.tracked else (
+                    body_position + self.markers @ rotation.T + self.rng.normal(0.0, 0.0003, self.markers.shape))
                 exposure = int(round(t * self.CLOCK_HZ))
                 transmit = int(round((t + self.latency) * self.CLOCK_HZ))
                 bodies = [body] if self.paths is None else [body, self.other_body(t)]
-                packet = self.natnet.frame_packet(self.number, bodies, exposure=exposure, transmit=transmit)
+                packet = self.natnet.frame_packet(self.number, bodies, markers, exposure=exposure, transmit=transmit)
                 self.pending.append((t + self.latency, packet))
         while self.pending and self.pending[0][0] <= t + 1e-9:
             self.socket.sendto(self.pending.popleft()[1], self.address)
@@ -430,10 +440,11 @@ class G1DdsSim:
                     self.band_on = True
                 elif action == "freeze_state":
                     frozen_until = t + args.freeze_seconds
-                elif action in ("mocap_off", "mocap_on", "mocap_over"):
+                elif action in ("mocap_off", "mocap_on", "mocap_over", "mocap_unfit"):
                     if self.motive is not None:
                         self.motive.tracked = action != "mocap_off"
                         self.motive.over = action == "mocap_over"
+                        self.motive.unfit = action == "mocap_unfit"
                 elif action == "move":
                     if self.motive is not None:
                         self.motive.move(t)
@@ -563,6 +574,8 @@ def main():
     motive.add_argument("--natnet-latency", type=float, default=0.0067, help="capture to sending, s")
     motive.add_argument("--natnet-drop", type=float, default=0.0, help="fraction of frames not sent")
     motive.add_argument("--natnet-seed", type=int, default=0)
+    motive.add_argument("--natnet-markers", type=Path, help="where its single markers sit (tools/mocap_marker_model.py): "
+                        "they are sent too, also after mocap_unfit")
     motive.add_argument("--natnet-paths", type=Path, help="another rigid body's paths (.npz, see MotiveStandIn); the "
                         "action move starts the next one")
     args = parser.parse_args()

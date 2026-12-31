@@ -13,6 +13,7 @@ plates, devices) are skipped whole. From a frame `parse` keeps
   the tracking flag;
 - the loose markers: the labeled-marker section's unlabeled, unoccluded markers, or the
   legacy unlabeled section when the labeled one is empty;
+- all single markers the cameras measured in that frame, with their labels;
 - the times of mid-exposure and of transmission on the server's clock, and the latency between
   them, once that clock's frequency is known (it comes with `NAT_SERVERINFO`, the answer to a
   connect).
@@ -49,6 +50,8 @@ class Frame:
     number: int  # Motive's frame counter: a gap is a dropped frame
     bodies: list = field(default_factory=list)  # Body
     markers: np.ndarray = field(default_factory=lambda: np.zeros((0, 3)))  # [N, 3]
+    points: np.ndarray = field(default_factory=lambda: np.zeros((0, 3)))  # [M, 3] all measured markers, loose or not
+    labels: np.ndarray = field(default_factory=lambda: np.zeros(0, np.int64))  # [M] rigid body's id * 65536 + marker
     latency: float = 0.0  # s, camera mid-exposure to leaving Motive
     timestamp: float = float("nan")  # s, Motive's own clock for this frame
     exposure: float = float("nan")  # s, camera mid-exposure on the server's high-resolution clock
@@ -63,7 +66,7 @@ DATA_PORT, COMMAND_PORT = 1511, 1510
 _BODY = struct.Struct("<i3f4ffh")  # 38 bytes
 _MARKER = struct.Struct("<i3ffhf")  # 26 bytes: id, position, size, params, residual
 _POINT = struct.Struct("<3f")
-_OCCLUDED, _UNLABELED = 0x01, 0x10
+_OCCLUDED, _MEASURED, _UNLABELED = 0x01, 0x02, 0x10
 BITSTREAM = (4, 1, 0, 0)  # the layout ``parse`` reads
 _NAME = 256  # sSender.szName
 
@@ -140,15 +143,21 @@ def parse(data, frequency=None):
     count, start, offset = _section(data, offset)  # labeled markers
     if offset - start != count * _MARKER.size:
         raise NatNetError("Labeled markers of an unexpected size")
-    loose = []
+    loose, points, labels = [], [], []
     for i in range(count):
         id_, x, y, z, _, params, _ = _MARKER.unpack_from(data, start + i * _MARKER.size)
         model = id_ >> 16
         if (params & _UNLABELED or model == 0) and not params & _OCCLUDED:
             loose.append((x, y, z))
+        if params & (_MEASURED | _UNLABELED) and not params & _OCCLUDED:  # not one filled in from the model
+            points.append((x, y, z))
+            labels.append(id_)
     if not count:
-        loose = legacy
+        loose = points = legacy
+        labels = [0] * len(legacy)
     frame.markers = np.array(loose, dtype=np.float64).reshape(-1, 3)
+    frame.points = np.array(points, dtype=np.float64).reshape(-1, 3)
+    frame.labels = np.array(labels, dtype=np.int64)
     _, _, offset = _section(data, offset)  # force plates
     _, _, offset = _section(data, offset)  # devices
     if offset + 16 <= len(data):  # timecode, subframe, then the timestamp
@@ -156,7 +165,9 @@ def parse(data, frequency=None):
     if frequency and offset + 40 <= len(data):
         # timecode, subframe, timestamp, then mid-exposure, received, transmit
         exposure, _, transmit = struct.unpack_from("<QQQ", data, offset + 16)
-        if transmit >= exposure:
+        if transmit and not exposure:  # Motive leaves the exposure out for a second or two now and then
+            frame.transmit = transmit / frequency
+        elif transmit >= exposure:
             frame.latency = (transmit - exposure) / frequency
             if transmit:
                 frame.exposure, frame.transmit = exposure / frequency, transmit / frequency

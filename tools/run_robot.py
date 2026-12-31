@@ -120,6 +120,9 @@ def parse_args():
     mocap.add_argument("--mocap-imu-limit", type=float, default=15.0, metavar="DEG",
                        help="take the pelvis IMU's orientation while the captured tilt is further than this from it: "
                             "Motive fits the rigid body the wrong way round (0: always take Motive's)")
+    mocap.add_argument("--mocap-markers", metavar="FILE",
+                       help="where the markers sit in the rigid body (tools/mocap_marker_model.py): while Motive does not "
+                            "track the body, its pose is solved from the single markers and the IMU")
     parser.add_argument("--stop-hold", type=float, default=2.0,
                         help="seconds the damping command is held after a stop signal, before the program exits")
     args = parser.parse_args()
@@ -144,6 +147,7 @@ def mocap_settings(args) -> MocapSettings:
         **({} if args.mocap_imu_limit > 0 else {"imu_heading_limit": None}),
         imu_tilt_limit=args.mocap_imu_limit if args.mocap_imu_limit > 0 else None,
         forward_to=args.mocap_forward,
+        markers=args.mocap_markers,
     )
 
 

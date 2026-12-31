@@ -29,6 +29,11 @@ place keeps its centre, and only the way from there to the pelvis went wrong. A 
 moved further than the pelvis can, or that has nothing before it to go by, is left out like an
 untracked one.
 
+Motive also stops tracking while most markers are in view, when one of them does not fit. With
+``settings.markers`` (the markers' places in the rigid body) such frames are solved here from the
+single markers and the IMU (``markers.MarkerFallback``), and only then: a pose Motive tracks is taken as
+above. The stream must carry Motive's labeled and unlabeled markers.
+
 The other rigid bodies in the stream (the balls, say) are kept too: ``others`` holds each
 one's newest pose, its frame counts and its speed. With ``settings.raw_log`` every packet is
 written as received (``natnet.RawLog``), so all bodies and loose markers can be read back at
@@ -55,6 +60,7 @@ import numpy as np
 
 from mimic2real.mocap import natnet
 from mimic2real.mocap.capture_clock import CaptureClock
+from mimic2real.mocap.markers import MarkerFallback, MarkerModel
 from mimic2real.mocap.pelvis import G1_PELVIS_IMU_OFFSET, PelvisEstimator, PelvisSettings
 from mimic2real.mocap.rotations import IDENTITY, conjugate, multiply, normalize, rotate, yaw
 
@@ -79,6 +85,7 @@ class MocapSettings:
     wait: float = 5.0  # s the environment waits for the first tracked pose
     imu_tilt_limit: float | None = 15.0  # deg between a pose's tilt and the IMU's; more: the IMU's is taken (None: no check)
     imu_heading_limit: float | None = 20.0  # deg the heading may jump against the IMU's between orientations taken
+    markers: str | None = None  # file of tools/mocap_marker_model.py: stand in for Motive when it does not track the body
     raw_log: str | None = None  # file for every NatNet packet as received: all rigid bodies and markers
     forward_to: str | None = None  # HOST:PORT that also gets every packet: Motive or a relay sends to one program only
 
@@ -149,7 +156,8 @@ class MocapOdometry:
         self.source = source
         self.capture_clock = CaptureClock()
         self.counts = {"frames": 0, "skipped": 0, "untracked": 0, "absent": 0, "errors": 0, "delayed": 0, "too_late": 0,
-                       "against_imu": 0, "against_imu_left_out": 0}
+                       "against_imu": 0, "against_imu_left_out": 0, "from_markers": 0}
+        self.fallback = MarkerFallback(MarkerModel.load(settings.markers), settings.mount_rotation) if settings.markers else None
         self.longest_wait = 0.0  # s the longest a frame waited in the network
         self.others: dict[int, OtherBody] = {}
         self._imu_orientations: deque = deque(maxlen=250)  # (stamp, wxyz) as received
@@ -215,11 +223,9 @@ class MocapOdometry:
                 body = b
             else:
                 self._take_other(b, frame, received)
-        if body is None:
-            self.counts["absent"] += 1
-            return
-        if not body.tracked:
-            self.counts["untracked"] += 1
+        if body is None or not body.tracked:
+            self.counts["absent" if body is None else "untracked"] += 1
+            self._take_markers(frame, captured, received)
             return
         if len(self._latencies) < 100_000:
             self._latencies.append(frame.latency)
@@ -231,9 +237,37 @@ class MocapOdometry:
             self.counts["against_imu"] += 1
             if quaternion is None or not self._could_have_moved(captured, body.position):
                 self.counts["against_imu_left_out"] += 1
+                self._take_markers(frame, captured, received)
                 return
+        elif self.fallback is not None and self._heading is not None:
+            imu = self._imu_at(captured)
+            if imu is not None:
+                self.fallback.follow(captured, body.position, normalize(quaternion), self._heading, frame.points, imu)
         self._last_taken = (captured, body.position)
         self.estimator.add_capture(captured, received, frame.number, body.position, quaternion)
+
+    def _take_markers(self, frame, captured, received):
+        """The rigid body's pose from the frame's single markers, where Motive gives none."""
+        if self.fallback is None or received - captured > TOO_LATE:
+            return
+        imu = self._imu_at(captured)
+        pose = None if imu is None else self.fallback.solve(captured, frame.points, imu)
+        if pose is None:
+            return
+        self.counts["from_markers"] += 1
+        self._last_taken = (captured, pose[0])
+        self.estimator.add_capture(captured, received, frame.number, *pose)
+
+    def _imu_at(self, captured):
+        """The pelvis's orientation by its IMU (wxyz) at ``captured``, or None without a sample near it."""
+        samples = list(self._imu_orientations)  # a copy: the low-state handler appends meanwhile
+        if not samples:
+            return None
+        k = bisect.bisect_left(samples, captured, key=lambda sample: sample[0])
+        stamp, imu = min(samples[max(0, k - 1):k + 1], key=lambda sample: abs(sample[0] - captured))
+        if abs(stamp - captured) > IMU_NEAR or not np.linalg.norm(imu) > 0.5:
+            return None
+        return multiply(normalize(imu), conjugate(np.asarray(self.settings.imu_rotation, np.float64)))
 
     def _could_have_moved(self, captured, position):
         """Whether the rigid body can have come to ``position`` from its last pose taken."""
@@ -248,15 +282,10 @@ class MocapOdometry:
         it fits the IMU's at the capture time or there is none to compare with; else the IMU's with
         the last heading taken, or None before the first."""
         s = self.settings
-        samples = list(self._imu_orientations)  # a copy: the low-state handler appends meanwhile
-        if not samples:
-            return quaternion
-        k = bisect.bisect_left(samples, captured, key=lambda sample: sample[0])
-        stamp, imu = min(samples[max(0, k - 1):k + 1], key=lambda sample: abs(sample[0] - captured))
-        if abs(stamp - captured) > IMU_NEAR or not np.linalg.norm(imu) > 0.5:
+        imu = self._imu_at(captured)
+        if imu is None:
             return quaternion
         pelvis = normalize(multiply(normalize(quaternion), s.mount_rotation))
-        imu = multiply(normalize(imu), conjugate(np.asarray(s.imu_rotation, np.float64)))
         w, x, y, z = multiply(pelvis, conjugate(imu))
         tilt = 2.0 * math.degrees(math.atan2(math.hypot(x, y), math.hypot(w, z)))
         heading = 2.0 * math.atan2(z, w)
@@ -448,6 +477,8 @@ class MocapOdometry:
         describe = getattr(self.source, "describe", None)
         if describe is not None:
             out["source"] = describe()
+        if self.fallback is not None:
+            out["markers"] = self.fallback.describe()
         if self.raw is not None:
             out["raw_log"] = {"path": str(self.settings.raw_log), "packets": self.raw.count}
         if self.forward is not None:
@@ -471,6 +502,15 @@ class MocapOdometry:
                        f"{largest['heading']:.0f} deg): Motive fits it the wrong way round. The IMU's orientation was "
                        f"taken instead, and {c['against_imu_left_out']} poses were left out. Is the markers' layout "
                        "nearly symmetric, or one loose or hidden?")
+        if self.fallback is not None:
+            f = self.fallback
+            if c["from_markers"]:
+                out.append(f"Motive did not track rigid body {self.settings.body_id} in {c['from_markers']} frames that its "
+                           "single markers gave the pose of: does one of them lie beside a reflection?")
+            if f.counts["checks"] >= f.CHECKS and not f.ready:
+                out.append(f"The marker model does not fit rigid body {self.settings.body_id} (off by up to "
+                           f"{f.largest_difference[0] * 1e3:.0f} mm, {f.largest_difference[1]:.0f} deg): it did not stand in for "
+                           "Motive. Was the rigid body made again? Measure it again (tools/mocap_marker_model.py).")
         if self.longest_wait > self.settings.timeout:
             out.append(f"Frames waited up to {self.longest_wait:.2f} s in the network ({c['delayed']} of {c['frames']} over "
                        f"{WAITED * 1e3:.0f} ms): the pose was lost meanwhile although the markers may have been seen.")
