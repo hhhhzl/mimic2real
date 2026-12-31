@@ -587,6 +587,12 @@ def run_episode(config, motion, condition, seed, *, policy_dir=None, checkpoint=
             traced.setdefault("pelvis_pos", []).append(env.data.qpos[:3].copy())
             traced.setdefault("pelvis_quat_wxyz", []).append(env.data.qpos[3:7].copy())
             traced.setdefault("joint_pos", []).append(np.asarray(env.dof_pos, dtype=np.float64).copy())
+            traced.setdefault("pelvis_velocity", []).append(env.data.qvel[:6].copy())
+            traced.setdefault("joint_vel", []).append(np.asarray(env.dof_vel, dtype=np.float64).copy())
+            traced.setdefault("joint_target", []).append(disturbances.previous_target.copy())
+            if getattr(getattr(policy, "history", None), "rows", None) is not None:
+                traced.setdefault("history_row", []).append(policy.history.rows[-1].copy())
+                traced.setdefault("action", []).append(policy.last_action.copy())
             traced.setdefault("joint_torque_asked", []).append(disturbances.torque_asked)
             traced.setdefault("joint_torque", []).append(disturbances.torque_applied)
             traced.setdefault("frame", []).append(frame)
@@ -653,7 +659,10 @@ def run_episode(config, motion, condition, seed, *, policy_dir=None, checkpoint=
         "wall_s": round(time.perf_counter() - started, 1),
     }
     if trace is not None:
-        np.savez(trace, joint_names=np.asarray(list(env.joint_names)), **{k: np.asarray(v) for k, v in traced.items()})
+        np.savez(trace, joint_names=np.asarray(list(env.joint_names)),
+                 motion_sha256=np.asarray([hashlib.sha256(Path(f).read_bytes()).hexdigest() for f in (motion, *files)]),
+                 joint_stiffness=np.asarray(env.stiffness, dtype=np.float64), joint_targets=np.asarray(joint_targets),
+                 **{k: np.asarray(v) for k, v in traced.items()})
     env.shutdown()
     return report
 
@@ -812,9 +821,11 @@ def main():
     run.add_argument("--seed", type=int, default=1)
     run.add_argument("--steps", type=int, help="at most this many 50 Hz ticks (1500; with --insert, to its end)")
     run.add_argument("--trace", type=Path,
-                     help="write per-tick arrays to this .npz: the pelvis pose, the joint positions, the joint torques "
-                          "(what the PD law asks and what the torque limits leave of it, means over the tick), the "
-                          "reference frame and the odometry (tools/compare_replay.py shows it beside a robot run)")
+                     help="write per-tick arrays to this .npz: the pelvis pose, the joint positions and their velocities, "
+                          "all after the tick; the policy's newest sensor row and action, the joint targets sent, the "
+                          "joint torques (what the PD law asks and what the torque limits leave of it, means over the "
+                          "tick), the reference frame and the odometry (tools/compare_replay.py shows it beside a "
+                          "robot run)")
     many = commands.add_parser("sweep", help="policies x motions x conditions x seeds in parallel")
     many.add_argument("--out", required=True)
     many.add_argument("--policy", action="append", required=True,
