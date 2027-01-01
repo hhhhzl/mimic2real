@@ -49,6 +49,8 @@ def run(tmp_path):
     tilted[70] = [np.cos(np.radians(4)), np.sin(np.radians(4)), 0, 0]  # 8 degrees
     torque = np.zeros((TICKS, 29))
     torque[70, ankle] = -31
+    torque[70, names.index("waist_pitch_joint")] = 42
+    torque[70, names.index("waist_yaw_joint")] = 60
     late = np.zeros(TICKS, int)
     late[100] = 1
     np.savez(record / "ticks_00000.npz", tick=np.arange(TICKS), pipeline_mode=mode, dof_pos=np.zeros((TICKS, 29)),
@@ -69,6 +71,7 @@ def test_a_run_in_one_line(run, tmp_path):
     assert row["tilt"] == pytest.approx(8, abs=0.5)
     assert row["ankles cut %"] == pytest.approx(10) and row["by N m"] == pytest.approx(10)
     assert row["ankle N m"] == pytest.approx(31)
+    assert row["waist N m"] == pytest.approx(42)
     assert row["lost s"] == pytest.approx(0.3) and row["late"] == 1
 
 

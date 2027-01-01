@@ -11,6 +11,7 @@ Over the ticks in which the policy had control:
   tilt      largest angle between the pelvis's vertical and the reference's (deg), by the IMU
   ankles    share of the ticks in which the joint-limit rule took torque from an ankle, how much on average
             in those (N m), and the largest torque an ankle motor reported (N m)
+  waist     the largest torque a waist roll or pitch motor reported (N m; the limit is 50)
   lost      the longest time without a tracked pose (s)
   turn      the rigid body's remaining turn about the vertical (deg), "-" where the pelvis tilted too little
   late      control ticks that came late
@@ -97,6 +98,7 @@ def summary(folder, motions):
     vertical = [quat_apply(quat_conjugate(t.quat), np.broadcast_to(up, t.pos.shape)) for t in (real, reference)]
     tilt = np.degrees(np.arccos(np.clip((vertical[0] * vertical[1]).sum(-1), -1, 1)))
     ankles = [k for k, name in enumerate(record.manifest["joint_names"]) if "ankle" in name]
+    waist = [k for k, name in enumerate(record.manifest["joint_names"]) if "waist_roll" in name or "waist_pitch" in name]
     taken = np.abs(np.asarray(record["cmd_kp"]) * (np.asarray(record["pd_target"]) - np.asarray(record["cmd_q"])))
     taken = np.nan_to_num(taken[ticks][:, ankles]).max(axis=1)
     turn = report.get("rigid_body_turn_measured") or {}
@@ -110,6 +112,7 @@ def summary(folder, motions):
         "ankles cut %": 100 * float((taken > CUT).mean()),
         "by N m": float(taken[taken > CUT].mean()) if (taken > CUT).any() else 0.0,
         "ankle N m": float(np.abs(np.asarray(record["tau_est"])[ticks][:, ankles]).max()),
+        "waist N m": float(np.abs(np.asarray(record["tau_est"])[ticks][:, waist]).max()),
         "lost s": longest(~captured) / 50 if captured.any() else None,
         "turn deg": turn.get("yaw_deg"),
         "late": int(np.asarray(record["frame_drop"])[ticks].clip(0).sum()),
@@ -132,6 +135,7 @@ def main():
     if not rows:
         return
     digits = {"seconds": 1, "apart max": 2, "apart end": 2, "tilt": 1, "ankles cut %": 0, "by N m": 1, "ankle N m": 0,
+              "waist N m": 0,
               "lost s": 2, "turn deg": 1}
     text = [[f"{v:.{digits[k]}f}" if k in digits and v is not None else "-" if v is None else str(v)
              for k, v in row.items()] for row in rows]
